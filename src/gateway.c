@@ -1359,6 +1359,20 @@ static int handle_weight(struct gateway *g, struct handle *req)
 	return 0;
 }
 
+static int handle_failure_domain(struct gateway *g, struct handle *req)
+{
+	tracef("handle failure domain");
+	struct cursor *cursor = &req->cursor;
+	START_V0(failure_domain, empty);
+	if (cursor->cap != 0) {
+		failure(req, DQLITE_PARSE, "unexpected failure domain data");
+		return 0;
+	}
+	g->config->failure_domain = request.failure_domain;
+	SUCCESS_V0(empty, EMPTY);
+	return 0;
+}
+
 int gateway__handle(struct gateway *g,
 		    struct handle *req,
 		    int type,
