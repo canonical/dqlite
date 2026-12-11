@@ -1107,8 +1107,7 @@ static int vfsWalFileWrite(sqlite3_file* file, const void* buf, int amount, sqli
 	 * See vfsWalFileRead.
 	 */
 	uint32_t page_size;
-	unsigned index;
-	struct vfsFrame *frame;
+	const uint8_t *cursor = buf;
 
 	/* WAL header. */
 	if (offset == 0) {
@@ -1125,54 +1124,56 @@ static int vfsWalFileWrite(sqlite3_file* file, const void* buf, int amount, sqli
 	page_size = vfsWalGetPageSize(&f->database->wal);
 	dqlite_assert(page_size > 0);
 
-	/* It is expected that once committed the WAL cannot be changed. 
-	 * As such, its index must be above the already committed part */
-	/* FIXME: this should likely be called "pageno" as it's 1-based. */
-	index = (unsigned)formatWalCalcFrameIndex((int)page_size, offset);
-	if (index <= f->database->wal.n_frames) {
-		return SQLITE_IOERR_WRITE;
-	}
-
-	unsigned tx_index = index - f->database->wal.n_frames;
-	if (tx_index > f->database->wal.n_tx) {
-		/* SQLite should access frames progressively, without jumping more than
-		 * one page after the end. */
-		unsigned new_n_tx = f->database->wal.n_tx + 1;
-		dqlite_assert(tx_index == new_n_tx);
-		/* Also, new frames always start by writing the header first */
-		dqlite_assert(amount == FORMAT__WAL_FRAME_HDR_SIZE);
-
-		frame = vfsFrameCreate(page_size);
-		if (frame == NULL) {
-			return SQLITE_NOMEM;
+	dqlite_assert(offset >= VFS__WAL_HEADER_SIZE);
+	unsigned frame_size = formatWalCalcFrameSize(page_size);
+	while (amount > 0) {
+		unsigned index =
+		    (unsigned)formatWalCalcFrameIndex((int)page_size, offset);
+		/* Committed frames cannot be overwritten. */
+		if (index <= f->database->wal.n_frames) {
+			return SQLITE_IOERR_WRITE;
 		}
-		/* TODO: use a capacity so that we don't reallocate for every frame */
-		struct vfsFrame **new_tx = sqlite3_realloc(f->database->wal.tx, (int)(sizeof(*new_tx) * new_n_tx));
-		if (new_tx == NULL) {
-			return SQLITE_NOMEM;
+
+		/* Only complete frame headers and pages are accepted. */
+		unsigned frame_offset =
+		    (unsigned)((offset - VFS__WAL_HEADER_SIZE) % frame_size);
+		dqlite_assert(frame_offset == 0 ||
+			      frame_offset == FORMAT__WAL_FRAME_HDR_SIZE);
+		unsigned n =
+		    frame_offset == 0 ? FORMAT__WAL_FRAME_HDR_SIZE : page_size;
+		dqlite_assert(amount >= (int)n);
+
+		unsigned tx_index = index - f->database->wal.n_frames;
+		struct vfsFrame *frame;
+		if (tx_index > f->database->wal.n_tx) {
+			/* New frames must be appended without gaps. */
+			unsigned new_n_tx = f->database->wal.n_tx + 1;
+			dqlite_assert(tx_index == new_n_tx);
+
+			frame = vfsFrameCreate(page_size);
+			if (frame == NULL) {
+				return SQLITE_NOMEM;
+			}
+			/* TODO: use a capacity so that we don't reallocate for every frame */
+			struct vfsFrame **new_tx = sqlite3_realloc(
+			    f->database->wal.tx, (int)(sizeof(*new_tx) * new_n_tx));
+			if (new_tx == NULL) {
+				vfsFrameDestroy(frame);
+				return SQLITE_NOMEM;
+			}
+			new_tx[f->database->wal.n_tx] = frame;
+			f->database->wal.tx = new_tx;
+			f->database->wal.n_tx = new_n_tx;
 		}
-		new_tx[f->database->wal.n_tx] = frame;
-		f->database->wal.tx = new_tx;
-		f->database->wal.n_tx = new_n_tx;
-	}
 
-	frame = f->database->wal.tx[tx_index - 1];
-	dqlite_assert(frame != NULL);
+		frame = f->database->wal.tx[tx_index - 1];
+		dqlite_assert(frame != NULL);
 
-	/* This is a WAL frame write. We expect either a frame
-	 * header or page write. */
-	if (amount == FORMAT__WAL_FRAME_HDR_SIZE) {
-		/* Frame header write. */
-		dqlite_assert(((offset - VFS__WAL_HEADER_SIZE) %
-			((int)page_size + FORMAT__WAL_FRAME_HDR_SIZE)) == 0);
-		memcpy(frame->header, buf, FORMAT__WAL_FRAME_HDR_SIZE);
-	} else {
-		/* Frame page write. */
-		dqlite_assert(amount == (int)page_size);
-		dqlite_assert(((offset - VFS__WAL_HEADER_SIZE -
-			 FORMAT__WAL_FRAME_HDR_SIZE) %
-			((int)page_size + FORMAT__WAL_FRAME_HDR_SIZE)) == 0);
-		memcpy(frame->page, buf, (size_t)amount);
+		uint8_t *dest = frame_offset == 0 ? frame->header : frame->page;
+		memcpy(dest, cursor, n);
+		cursor += n;
+		amount -= (int)n;
+		offset += n;
 	}
 
 	return SQLITE_OK;
