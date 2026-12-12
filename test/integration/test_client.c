@@ -181,6 +181,71 @@ TEST(client, semicolons, setUp, tearDown, 0, NULL)
 	return MUNIT_OK;
 }
 
+/* A value whose storage class doesn't match the declared type of a time or
+ * boolean column must be returned with its own storage class instead of
+ * crashing the server. SQLite's typing is dynamic, so this is valid data. */
+TEST(client, mismatchedStorageClass, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	uint64_t last_insert_id;
+	uint64_t rows_affected;
+	struct row *row;
+	(void)params;
+
+	EXEC_SQL(
+	    "CREATE TABLE t ("
+	    "  bool_col      BOOLEAN,"
+	    "  datetime_col  DATETIME,"
+	    "  date_col      DATE,"
+	    "  timestamp_col TIMESTAMP)",
+	    &last_insert_id, &rows_affected);
+	/* Matching storage classes keep the special time and boolean types. */
+	EXEC_SQL(
+	    "INSERT INTO t VALUES (1, '2024-01-02T03:04:05Z', "
+	    "'2024-01-02', '2024-01-02T03:04:05Z')",
+	    &last_insert_id, &rows_affected);
+	/* Mismatched ones are returned as stored. */
+	EXEC_SQL("INSERT INTO t VALUES ('yes', 1.5, x'0102', 2.5)",
+		 &last_insert_id, &rows_affected);
+	EXEC_SQL("INSERT INTO t VALUES (1.5, x'0102', 1.5, x'0304')",
+		 &last_insert_id, &rows_affected);
+
+	QUERY_SQL(
+	    "SELECT bool_col, datetime_col, date_col, timestamp_col "
+	    "FROM t ORDER BY rowid",
+	    &f->rows);
+	munit_assert_uint(f->rows.column_count, ==, 4);
+
+	row = f->rows.next;
+	munit_assert_not_null(row);
+	munit_assert_int(row->values[0].type, ==, DQLITE_BOOLEAN);
+	munit_assert_int(row->values[1].type, ==, DQLITE_ISO8601);
+	munit_assert_int(row->values[2].type, ==, DQLITE_ISO8601);
+	munit_assert_int(row->values[3].type, ==, DQLITE_ISO8601);
+
+	row = row->next;
+	munit_assert_not_null(row);
+	munit_assert_int(row->values[0].type, ==, SQLITE_TEXT);
+	munit_assert_string_equal(row->values[0].text, "yes");
+	munit_assert_int(row->values[1].type, ==, SQLITE_FLOAT);
+	munit_assert_double_equal(row->values[1].real, 1.5, 3);
+	munit_assert_int(row->values[2].type, ==, SQLITE_BLOB);
+	munit_assert_size(row->values[2].blob.len, ==, 2);
+	munit_assert_int(row->values[3].type, ==, SQLITE_FLOAT);
+	munit_assert_double_equal(row->values[3].real, 2.5, 3);
+
+	row = row->next;
+	munit_assert_not_null(row);
+	munit_assert_int(row->values[0].type, ==, SQLITE_FLOAT);
+	munit_assert_double_equal(row->values[0].real, 1.5, 3);
+	munit_assert_int(row->values[1].type, ==, SQLITE_BLOB);
+	munit_assert_int(row->values[2].type, ==, SQLITE_FLOAT);
+	munit_assert_int(row->values[3].type, ==, SQLITE_BLOB);
+	munit_assert_ptr_null(row->next);
+
+	return MUNIT_OK;
+}
+
 /* A NULL value must be encoded with the SQLITE_NULL type tag regardless of
  * the column's declared type. */
 TEST(client, nullPreservedAcrossDeclaredTypes, setUp, tearDown, 0, NULL)
