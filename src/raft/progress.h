@@ -28,6 +28,7 @@ struct raft_progress
 	    snapshot_last_send; /* Timestamp of last InstallSnaphot RPC. */
 	bool recent_recv;    /* A msg was received within election timeout. */
 	raft_flags features; /* What the server is capable of. */
+	bool demoted; /* A spare that may not know yet that it's a spare. */
 };
 
 /* Create and initialize the array of progress objects used by the leader to *
