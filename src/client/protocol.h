@@ -241,6 +241,12 @@ DQLITE_VISIBLE_TO_TESTS int clientSendWeight(struct client_proto *c,
 					     uint64_t weight,
 					     struct client_context *context);
 
+/* Send a request to set the failure domain of the attached server. */
+DQLITE_VISIBLE_TO_TESTS int clientSendFailureDomain(
+	struct client_proto *c,
+	uint64_t failure_domain,
+	struct client_context *context);
+
 /* Receive a response with the ID and address of a single node. */
 DQLITE_VISIBLE_TO_TESTS int clientRecvServer(struct client_proto *c,
 					     uint64_t *id,

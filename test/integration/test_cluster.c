@@ -84,6 +84,86 @@ static MunitParameterEnum cluster_params[] = {
 	{ NULL, NULL },
 };
 
+/* Change each voter's domain while a write transaction is open on the leader. */
+TEST(cluster, liveFailureDomain, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	struct client_context context;
+	struct client_node_info *servers;
+	uint64_t n_servers;
+	uint64_t leader;
+	char *address;
+	uint64_t last_insert_id;
+	uint64_t rows_affected;
+	struct rows rows;
+	int rv;
+
+	HANDSHAKE;
+	for (unsigned i = 1; i < N_SERVERS; i++) {
+		struct test_server *s = &f->servers[i];
+		ADD(s->id, s->address);
+		ASSIGN(s->id, DQLITE_VOTER);
+		HANDSHAKE_C(test_server_client(s));
+	}
+
+	OPEN;
+	EXEC_SQL("BEGIN", &last_insert_id, &rows_affected);
+	EXEC_SQL("CREATE TABLE test (n INT)", &last_insert_id, &rows_affected);
+
+	for (unsigned i = 0; i < N_SERVERS; i++) {
+		struct test_server *s = &f->servers[i];
+		struct client_proto setter;
+		struct client_proto *reader = test_server_client(s);
+		uint64_t domain = UINT64_C(0x100000000) + s->id;
+		uint64_t actual;
+		uint64_t weight;
+
+		test_server_client_connect(s, &setter);
+		HANDSHAKE_C(&setter);
+		clientContextMillis(&context, 5000);
+		rv = clientSendFailureDomain(&setter, domain, &context);
+		munit_assert_int(rv, ==, 0);
+		rv = clientRecvEmpty(&setter, &context);
+		munit_assert_int(rv, ==, 0);
+		clientClose(&setter);
+
+		/* A connection established before the update sees it too. */
+		rv = clientSendDescribe(reader, &context);
+		munit_assert_int(rv, ==, 0);
+		rv = clientRecvMetadata(reader, &actual, &weight, &context);
+		munit_assert_int(rv, ==, 0);
+		munit_assert_uint64(actual, ==, domain);
+		munit_assert_uint64(weight, ==, 0);
+	}
+
+	EXEC_SQL("INSERT INTO test VALUES (1)", &last_insert_id, &rows_affected);
+	EXEC_SQL("COMMIT", &last_insert_id, &rows_affected);
+	QUERY_SQL("SELECT n FROM test", &rows);
+	munit_assert_not_null(rows.next);
+	munit_assert_int64(rows.next->values[0].integer, ==, 1);
+	clientCloseRows(&rows);
+
+	clientContextMillis(&context, 5000);
+	rv = clientSendLeader(f->client, &context);
+	munit_assert_int(rv, ==, 0);
+	rv = clientRecvServer(f->client, &leader, &address, &context);
+	munit_assert_int(rv, ==, 0);
+	munit_assert_uint64(leader, ==, f->servers[0].id);
+	free(address);
+
+	rv = clientSendCluster(f->client, &context);
+	munit_assert_int(rv, ==, 0);
+	rv = clientRecvServers(f->client, &servers, &n_servers, &context);
+	munit_assert_int(rv, ==, 0);
+	munit_assert_uint64(n_servers, ==, N_SERVERS);
+	for (unsigned i = 0; i < n_servers; i++) {
+		munit_assert_int(servers[i].role, ==, DQLITE_VOTER);
+		free(servers[i].addr);
+	}
+	free(servers);
+	return MUNIT_OK;
+}
+
 /* Restart a node and check if all data is there */
 TEST(cluster, restart, setUp, tearDown, 0, cluster_params)
 {
