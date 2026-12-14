@@ -1,3 +1,4 @@
+#include "../../../src/raft/progress.h"
 #include "../lib/cluster.h"
 #include "../../lib/runner.h"
 
@@ -471,7 +472,7 @@ TEST(raft_assign, demoteLeaderToSpare, setUp, tearDown, 0, NULL)
         CLUSTER_STEP_UNTIL_ELAPSED(1000);                          \
     } while (0)
 
-/* Role that the server at index I has for itself. */
+/* Role that the given server has for itself in its own configuration. */
 static int ownRole(struct raft *raft)
 {
     unsigned i;
@@ -586,6 +587,202 @@ TEST(raft_assign, demoteOfflineVoterThenChangeLeader, setUp, tearDown, 0, NULL)
     CLUSTER_STEP_UNTIL_ELAPSED(10000);
     ASSERT_LEARNED_SPARE(2);
     munit_assert_int(CLUSTER_LEADER, ==, 1);
+
+    return MUNIT_OK;
+}
+
+/* Time at which node 0 last sent entries or a heartbeat to the server at
+ * index I. */
+#define LAST_SEND(I) (CLUSTER_RAFT(0)->leader_state.progress[I].last_send)
+
+/* The leader gives up on a demoted server that doesn't answer for an election
+ * timeout. */
+TEST(raft_assign, demoteOfflineVoterStaysOffline, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    raft_time last_send;
+    THREE_VOTERS;
+
+    CLUSTER_SATURATE_BOTHWAYS(0, 2);
+    CLUSTER_SATURATE_BOTHWAYS(1, 2);
+    ASSIGN(0, 3, RAFT_SPARE);
+    CLUSTER_STEP_UNTIL_ELAPSED(3000);
+
+    last_send = LAST_SEND(2);
+    CLUSTER_STEP_UNTIL_ELAPSED(3000);
+    munit_assert_ullong(LAST_SEND(2), ==, last_send);
+
+    return MUNIT_OK;
+}
+
+static bool serverThreeIsBeingNotified(struct raft_fixture *f, void *arg)
+{
+    (void)arg;
+    return raft_fixture_get(f, 0)->leader_state.progress[2].demoted;
+}
+
+/* A demoted server that comes back after the leader gave up on it is notified
+ * again. */
+TEST(raft_assign, demoteOfflineVoterReturnsLate, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    THREE_VOTERS;
+
+    CLUSTER_SATURATE_BOTHWAYS(0, 2);
+    CLUSTER_SATURATE_BOTHWAYS(1, 2);
+    ASSIGN(0, 3, RAFT_SPARE);
+    CLUSTER_STEP_UNTIL_ELAPSED(3000);
+    munit_assert_false(serverThreeIsBeingNotified(&f->cluster, NULL));
+
+    CLUSTER_DESATURATE_BOTHWAYS(0, 2);
+    CLUSTER_DESATURATE_BOTHWAYS(1, 2);
+    CLUSTER_STEP_UNTIL(serverThreeIsBeingNotified, NULL, 5000);
+    /* The request counts as a sign of life. */
+    munit_assert_true(CLUSTER_RAFT(0)->leader_state.progress[2].recent_recv);
+    CLUSTER_STEP_UNTIL_ELAPSED(500);
+    ASSERT_LEARNED_SPARE(2);
+
+    return MUNIT_OK;
+}
+
+/* A demoted stand-by learns about it too. */
+TEST(raft_assign, demoteStandByToSpare, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    GROW;
+    ADD(0, 3);
+    {
+        ASSIGN(0, 3, RAFT_STANDBY);
+    }
+    CLUSTER_STEP_UNTIL_ELAPSED(1000);
+    munit_assert_int(ownRole(CLUSTER_RAFT(2)), ==, RAFT_STANDBY);
+
+    {
+        ASSIGN(0, 3, RAFT_SPARE);
+    }
+    CLUSTER_STEP_UNTIL_ELAPSED(500);
+    ASSERT_LEARNED_SPARE(2);
+
+    return MUNIT_OK;
+}
+
+/* A server that is promoted back before learning about its demotion ends up as
+ * a voter. */
+TEST(raft_assign, demoteThenPromoteOfflineVoter, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    THREE_VOTERS;
+
+    CLUSTER_SATURATE_BOTHWAYS(0, 2);
+    CLUSTER_SATURATE_BOTHWAYS(1, 2);
+    ASSIGN(0, 3, RAFT_SPARE);
+    {
+        ASSIGN_SUBMIT(0, 3, RAFT_VOTER);
+        CLUSTER_STEP_UNTIL_ELAPSED(300);
+        CLUSTER_DESATURATE_BOTHWAYS(0, 2);
+        CLUSTER_DESATURATE_BOTHWAYS(1, 2);
+        ASSIGN_WAIT;
+    }
+    CLUSTER_STEP_UNTIL_ELAPSED(2000);
+    munit_assert_int(ownRole(CLUSTER_RAFT(2)), ==, RAFT_VOTER);
+    munit_assert_int(CLUSTER_STATE(2), ==, RAFT_FOLLOWER);
+    munit_assert_int(CLUSTER_LEADER, ==, 0);
+
+    return MUNIT_OK;
+}
+
+/* A spare whose term is too far ahead is left alone, since it would depose the
+ * leader. */
+TEST(raft_assign, ignoreSparePreVoteWithHigherTerm, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    raft_term term;
+    THREE_VOTERS;
+
+    CLUSTER_SATURATE_BOTHWAYS(0, 2);
+    CLUSTER_SATURATE_BOTHWAYS(1, 2);
+    ASSIGN(0, 3, RAFT_SPARE);
+    CLUSTER_STEP_UNTIL_ELAPSED(3000);
+    term = CLUSTER_TERM(0);
+    CLUSTER_RAFT(2)->current_term = term + 5;
+
+    CLUSTER_DESATURATE_BOTHWAYS(0, 2);
+    CLUSTER_DESATURATE_BOTHWAYS(1, 2);
+    CLUSTER_STEP_UNTIL_ELAPSED(10000);
+    munit_assert_int(CLUSTER_STATE(0), ==, RAFT_LEADER);
+    munit_assert_ullong(CLUSTER_TERM(0), ==, term);
+    munit_assert_int(ownRole(CLUSTER_RAFT(2)), ==, RAFT_VOTER);
+
+    return MUNIT_OK;
+}
+
+/* A demoted server that fell behind the log gets a snapshot. */
+TEST(raft_assign, demoteOfflineVoterBehindSnapshot, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    unsigned i;
+    THREE_VOTERS;
+    for (i = 0; i < CLUSTER_N; i++) {
+        raft_set_snapshot_threshold(CLUSTER_RAFT(i), 3);
+        raft_set_snapshot_trailing(CLUSTER_RAFT(i), 1);
+    }
+
+    CLUSTER_SATURATE_BOTHWAYS(0, 2);
+    CLUSTER_SATURATE_BOTHWAYS(1, 2);
+    ASSIGN(0, 3, RAFT_SPARE);
+    for (i = 0; i < 10; i++) {
+        CLUSTER_MAKE_PROGRESS;
+    }
+    CLUSTER_STEP_UNTIL_ELAPSED(3000);
+
+    CLUSTER_DESATURATE_BOTHWAYS(0, 2);
+    CLUSTER_DESATURATE_BOTHWAYS(1, 2);
+    CLUSTER_STEP_UNTIL_ELAPSED(10000);
+    munit_assert_int(CLUSTER_N_RECV(2, RAFT_IO_INSTALL_SNAPSHOT), >, 0);
+    ASSERT_LEARNED_SPARE(2);
+
+    return MUNIT_OK;
+}
+
+/* A demotion that fails to be appended leaves no trace. */
+TEST(raft_assign, demoteVoterToSpareNoMemory, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    static struct raft_change req;
+    int rv;
+    THREE_VOTERS;
+
+    HeapFaultConfig(&f->heap, 0, 1);
+    HeapFaultEnable(&f->heap);
+    rv = raft_assign(CLUSTER_RAFT(0), &req, 3, RAFT_SPARE, NULL);
+    munit_assert_int(rv, ==, RAFT_NOMEM);
+    munit_assert_false(CLUSTER_RAFT(0)->leader_state.progress[2].demoted);
+
+    return MUNIT_OK;
+}
+
+static bool leaderGotPreVote(struct raft_fixture *f, void *arg)
+{
+    unsigned *n = arg;
+    return raft_fixture_n_recv(f, 0, RAFT_IO_REQUEST_VOTE) > *n;
+}
+
+/* A pre-vote request from a voter doesn't count as contact with the leader,
+ * unlike one from a demoted server. */
+TEST(raft_assign, preVoteFromVoterIsNotContact, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    unsigned n;
+    THREE_VOTERS;
+
+    /* Server 3 stops hearing from the leader and starts asking for votes. */
+    CLUSTER_SATURATE(0, 2);
+    CLUSTER_STEP_UNTIL_ELAPSED(3000);
+    n = CLUSTER_N_RECV(0, RAFT_IO_REQUEST_VOTE);
+    CLUSTER_STEP_UNTIL(leaderGotPreVote, &n, 5000);
+
+    munit_assert_false(CLUSTER_RAFT(0)->leader_state.progress[2].recent_recv);
+    munit_assert_false(CLUSTER_RAFT(0)->leader_state.progress[2].demoted);
 
     return MUNIT_OK;
 }

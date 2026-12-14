@@ -387,6 +387,13 @@ void replicationNotifyDemoted(struct raft *r, raft_id id)
 	}
 }
 
+void replicationForgetDemoted(struct raft *r, unsigned i)
+{
+	dqlite_assert(r->state == RAFT_LEADER);
+
+	r->leader_state.progress[i].demoted = false;
+}
+
 /* Possibly trigger I/O requests for newly appended log entries or heartbeats.
  *
  * This function loops through all followers and triggers replication on them.
@@ -802,7 +809,7 @@ int replicationUpdate(struct raft *r,
 	 * spare now, so we can stop replicating to it. */
 	if (last_index >= r->configuration_committed_index &&
 	    last_index >= r->configuration_uncommitted_index) {
-		r->leader_state.progress[i].demoted = false;
+		replicationForgetDemoted(r, i);
 	}
 
 	/* If the RPC succeeded, update our counters for this server.

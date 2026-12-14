@@ -330,6 +330,7 @@ int raft_assign(struct raft *r,
 		if (rv != 0) {
 			tracef("clientChangeConfiguration failed %d", rv);
 			r->configuration.servers[server_index].role = old_role;
+			replicationForgetDemoted(r, server_index);
 			return rv;
 		}
 

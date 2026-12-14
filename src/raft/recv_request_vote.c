@@ -2,7 +2,9 @@
 
 #include "../lib/assert.h"
 #include "../tracing.h"
+#include "configuration.h"
 #include "election.h"
+#include "progress.h"
 #include "recv.h"
 #include "replication.h"
 
@@ -44,7 +46,14 @@ int recvRequestVote(struct raft *r,
 	 * only act if that's not the case. */
 	if (r->state == RAFT_LEADER && args->pre_vote &&
 	    args->term <= r->current_term + 1) {
-		replicationNotifyDemoted(r, id);
+		unsigned i = configurationIndexOf(&r->configuration, id);
+		if (i < r->configuration.n &&
+		    r->configuration.servers[i].role == RAFT_SPARE) {
+			/* We just heard from it, so don't give up on it at the
+			 * next contact quorum check. */
+			progressMarkRecentRecv(r, i);
+			replicationNotifyDemoted(r, id);
+		}
 	}
 
 	/* Reject the request if we have a leader.

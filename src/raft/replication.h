@@ -96,10 +96,17 @@ int replicationApply(struct raft *r);
 void replicationQuorum(struct raft *r, const raft_index index);
 
 /* Keep replicating to the server with the given ID, if it's a spare, until it
- * has the latest configuration. Without it, a server demoted to spare would
- * never learn about it and would keep starting elections.
+ * has the latest configuration or stops answering for an election timeout.
+ * Without it, a server demoted to spare would never learn about it and would
+ * keep starting elections.
  *
  * It must be called only by leaders. */
 void replicationNotifyDemoted(struct raft *r, raft_id id);
+
+/* Stop replicating to the i'th server if it's a spare that was being notified
+ * of its demotion.
+ *
+ * It must be called only by leaders. */
+void replicationForgetDemoted(struct raft *r, unsigned i);
 
 #endif /* REPLICATION_H_ */
