@@ -1124,15 +1124,18 @@ static int vfsWalFileWrite(sqlite3_file* file, const void* buf, int amount, sqli
 	page_size = vfsWalGetPageSize(&f->database->wal);
 	dqlite_assert(page_size > 0);
 
+	/* Committed frames cannot be overwritten. */
+	unsigned first_index =
+	    (unsigned)formatWalCalcFrameIndex((int)page_size, offset);
+	if (first_index <= f->database->wal.n_frames) {
+		return SQLITE_IOERR_WRITE;
+	}
+
 	dqlite_assert(offset >= VFS__WAL_HEADER_SIZE);
 	unsigned frame_size = formatWalCalcFrameSize(page_size);
 	while (amount > 0) {
 		unsigned index =
 		    (unsigned)formatWalCalcFrameIndex((int)page_size, offset);
-		/* Committed frames cannot be overwritten. */
-		if (index <= f->database->wal.n_frames) {
-			return SQLITE_IOERR_WRITE;
-		}
 
 		/* Only complete frame headers and pages are accepted. */
 		unsigned frame_offset =
