@@ -653,6 +653,198 @@ TEST(VfsRead, neverWritten, setUp, tearDown, 0, NULL)
 
 SUITE(VfsWrite)
 
+static sqlite3_file *test_wal_open(struct fixture *f)
+{
+	sqlite3_file *db = __file_create_main_db(f);
+	int rc = db->pMethods->xClose(db);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	free(db);
+
+	vfsFillPath(f, "test.db-wal");
+	sqlite3_file *wal = __file_create(&f->vfs, f->path, SQLITE_OPEN_WAL);
+	unsigned char header[FORMAT__WAL_HDR_SIZE] = {0};
+	unsigned page_size = f->config.page_size;
+	if (page_size == FORMAT__PAGE_SIZE_MAX) {
+		page_size = 1;
+	}
+	header[8] = (unsigned char)(page_size >> 24);
+	header[9] = (unsigned char)(page_size >> 16);
+	header[10] = (unsigned char)(page_size >> 8);
+	header[11] = (unsigned char)page_size;
+	rc = wal->pMethods->xWrite(wal, header, sizeof header, 0);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	return wal;
+}
+
+static char *test_wal_write_modes[] = {
+    "header-first", "page-first", "coalesced", "batched", NULL,
+};
+static char *test_wal_page_sizes[] = {"512", "4096", "65536", NULL};
+static MunitParameterEnum test_wal_write_params[] = {
+    {"write-mode", test_wal_write_modes},
+    {"page-size", test_wal_page_sizes},
+    {NULL, NULL},
+};
+
+/* Complete headers and pages can be written separately or together, in either
+ * order. */
+TEST(VfsWrite, walFrames, setUp, tearDown, 0, test_wal_write_params)
+{
+	struct fixture *f = data;
+	const char *mode = munit_parameters_get(params, "write-mode");
+	int page_size = atoi(munit_parameters_get(params, "page-size"));
+	int header_size = FORMAT__WAL_FRAME_HDR_SIZE;
+	int frame_size = formatWalCalcFrameSize(page_size);
+	int size = 2 * frame_size;
+	unsigned char *buf = munit_malloc((size_t)size);
+	unsigned char *read = munit_malloc((size_t)frame_size);
+	f->config.page_size = (unsigned)page_size;
+	sqlite3_file *wal = test_wal_open(f);
+	int rc;
+
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < size; i++) {
+			buf[i] = (unsigned char)((i + pass) % 251);
+		}
+		if (strcmp(mode, "header-first") == 0 ||
+		    strcmp(mode, "page-first") == 0) {
+			for (int i = 0; i < 2; i++) {
+				int start = i * frame_size;
+				int first = strcmp(mode, "header-first") == 0 ?
+						0 : header_size;
+				int second = first == 0 ? header_size : 0;
+				rc = wal->pMethods->xWrite(
+				    wal, buf + start + first,
+				    first == 0 ? header_size : page_size,
+				    FORMAT__WAL_HDR_SIZE + start + first);
+				munit_assert_int(rc, ==, SQLITE_OK);
+				rc = wal->pMethods->xWrite(
+				    wal, buf + start + second,
+				    second == 0 ? header_size : page_size,
+				    FORMAT__WAL_HDR_SIZE + start + second);
+				munit_assert_int(rc, ==, SQLITE_OK);
+			}
+		} else {
+			int chunk = frame_size;
+			if (strcmp(mode, "batched") == 0) {
+				chunk = size;
+			}
+			for (int start = 0; start < size; start += chunk) {
+				rc = wal->pMethods->xWrite(
+				    wal, buf + start, chunk,
+				    FORMAT__WAL_HDR_SIZE + start);
+				munit_assert_int(rc, ==, SQLITE_OK);
+			}
+		}
+
+		for (int i = 0; i < 2; i++) {
+			int start = i * frame_size;
+			sqlite3_int64 offset = FORMAT__WAL_HDR_SIZE + start;
+			rc = wal->pMethods->xRead(wal, read, frame_size, offset);
+			munit_assert_int(rc, ==, SQLITE_OK);
+			munit_assert_memory_equal(frame_size, read, buf + start);
+			rc = wal->pMethods->xRead(wal, read, header_size, offset);
+			munit_assert_int(rc, ==, SQLITE_OK);
+			munit_assert_memory_equal(header_size, read, buf + start);
+			rc = wal->pMethods->xRead(wal, read, page_size,
+						offset + header_size);
+			munit_assert_int(rc, ==, SQLITE_OK);
+			munit_assert_memory_equal(page_size, read,
+						  buf + start + header_size);
+		}
+	}
+
+	rc = wal->pMethods->xClose(wal);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	free(wal);
+	free(read);
+	free(buf);
+	return MUNIT_OK;
+}
+
+static char *test_wal_oom_delays[] = {"0", "1", "2", NULL};
+static char *test_wal_oom_repeats[] = {"1", NULL};
+static MunitParameterEnum test_wal_oom_params[] = {
+    {TEST_HEAP_FAULT_DELAY, test_wal_oom_delays},
+    {TEST_HEAP_FAULT_REPEAT, test_wal_oom_repeats},
+    {NULL, NULL},
+};
+
+/* Failed frame allocation leaves no memory behind and can be retried. */
+TEST(VfsWrite, walOom, setUp, tearDown, 0, test_wal_oom_params)
+{
+	struct fixture *f = data;
+	sqlite3_file *wal = test_wal_open(f);
+	unsigned char buf[FORMAT__WAL_FRAME_HDR_SIZE + 512] = {0};
+	unsigned char read[sizeof buf];
+	int before, after, highwater;
+	int rc = sqlite3_status(SQLITE_STATUS_MEMORY_USED, &before, &highwater, 0);
+	munit_assert_int(rc, ==, SQLITE_OK);
+
+	test_heap_fault_enable();
+	rc = wal->pMethods->xWrite(wal, buf, sizeof buf, FORMAT__WAL_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_NOMEM);
+	rc = sqlite3_status(SQLITE_STATUS_MEMORY_USED, &after, &highwater, 0);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	munit_assert_int(after, ==, before);
+
+	rc = wal->pMethods->xWrite(wal, buf, sizeof buf, FORMAT__WAL_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	rc = wal->pMethods->xRead(wal, read, sizeof read, FORMAT__WAL_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	munit_assert_memory_equal(sizeof buf, read, buf);
+
+	rc = wal->pMethods->xClose(wal);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	free(wal);
+	return MUNIT_OK;
+}
+
+/* Committed frames cannot be overwritten. */
+TEST(VfsWrite, walCommitted, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	f->config.checkpoint_threshold = 1000;
+	sqlite3 *db = test_db_open();
+	EXEC(db, "CREATE TABLE test(n INT)");
+	struct vfsTransaction tx;
+	int rc = VfsPoll(db, &tx);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	rc = VfsApply(db, &tx);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	for (unsigned i = 0; i < tx.n_pages; i++) {
+		sqlite3_free(tx.pages[i]);
+	}
+	sqlite3_free(tx.pages);
+	sqlite3_free(tx.page_numbers);
+
+	vfsFillPath(f, "test.db-wal");
+	sqlite3_file *wal = __file_create(&f->vfs, f->path, SQLITE_OPEN_WAL);
+	unsigned char before[FORMAT__WAL_FRAME_HDR_SIZE + 512];
+	unsigned char after[sizeof before];
+	unsigned char buf[sizeof before] = {0};
+	rc = wal->pMethods->xRead(wal, before, sizeof before,
+				 FORMAT__WAL_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	rc = wal->pMethods->xWrite(wal, buf, FORMAT__WAL_FRAME_HDR_SIZE,
+				  FORMAT__WAL_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_IOERR_WRITE);
+	rc = wal->pMethods->xWrite(
+	    wal, buf, 512, FORMAT__WAL_HDR_SIZE + FORMAT__WAL_FRAME_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_IOERR_WRITE);
+	rc = wal->pMethods->xWrite(wal, buf, sizeof buf, FORMAT__WAL_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_IOERR_WRITE);
+	rc = wal->pMethods->xRead(wal, after, sizeof after, FORMAT__WAL_HDR_SIZE);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	munit_assert_memory_equal(sizeof before, before, after);
+
+	rc = wal->pMethods->xClose(wal);
+	munit_assert_int(rc, ==, SQLITE_OK);
+	free(wal);
+	__db_close(db);
+	return MUNIT_OK;
+}
+
 /* Write the header of the database file. */
 TEST(VfsWrite, dbHeader, setUp, tearDown, 0, NULL)
 {
