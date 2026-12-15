@@ -44,6 +44,38 @@ static void tearDown(void *data)
 	free(f);
 }
 
+TEST(client, failureDomainExpired, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	struct client_context context;
+	uint64_t domain;
+	uint64_t weight;
+	int rv;
+	(void)params;
+
+	clientContextMillis(&context, 5000);
+	rv = clientSendFailureDomain(f->client, 7, &context);
+	munit_assert_int(rv, ==, 0);
+	rv = clientRecvEmpty(f->client, &context);
+	munit_assert_int(rv, ==, 0);
+
+	/* Expire the deadline before the client can write any bytes. */
+	clientContextMillis(&context, 0);
+	context.deadline.tv_sec--;
+	rv = clientSendFailureDomain(f->client, 9, &context);
+	munit_assert_int(rv, ==, DQLITE_CLIENT_PROTO_SHORT);
+
+	test_server_client_reconnect(&f->server, f->client);
+	HANDSHAKE;
+	clientContextMillis(&context, 5000);
+	rv = clientSendDescribe(f->client, &context);
+	munit_assert_int(rv, ==, 0);
+	rv = clientRecvMetadata(f->client, &domain, &weight, &context);
+	munit_assert_int(rv, ==, 0);
+	munit_assert_uint64(domain, ==, 7);
+	return MUNIT_OK;
+}
+
 TEST(client, exec, setUp, tearDown, 0, NULL)
 {
 	struct fixture *f = data;

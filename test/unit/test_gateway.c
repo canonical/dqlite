@@ -3570,6 +3570,12 @@ TEST_CASE(failure_domain, invalid, NULL)
 	ASSERT_FAILURE(DQLITE_PARSE, "unrecognized schema version");
 	assertMetadata(f, 7, 0);
 
+	/* A missing domain is a decode error, not a request to clear it. */
+	buffer__reset(f->buf1);
+	HANDLE_STATUS(DQLITE_REQUEST_FAILURE_DOMAIN, DQLITE_PARSE);
+	munit_assert_false(f->context->invoked);
+	assertMetadata(f, 7, 0);
+
 	ENCODE(&request, failure_domain);
 	char *extra = buffer__advance(f->buf1, SERIALIZE__WORD_SIZE);
 	munit_assert_ptr_not_null(extra);
