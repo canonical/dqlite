@@ -16,6 +16,7 @@ static void initProgress(struct raft_progress *p, raft_index last_index)
 	p->recent_recv = false;
 	p->state = PROGRESS__PROBE;
 	p->features = 0;
+	p->demoted = false;
 }
 
 int progressBuildArray(struct raft *r)

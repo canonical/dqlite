@@ -95,4 +95,11 @@ int replicationApply(struct raft *r);
  *   matchIndex[i] >= N, and log[N].term == currentTerm: set commitIndex = N */
 void replicationQuorum(struct raft *r, const raft_index index);
 
+/* Keep replicating to the server with the given ID, if it's a spare, until it
+ * has the latest configuration. Without it, a server demoted to spare would
+ * never learn about it and would keep starting elections.
+ *
+ * It must be called only by leaders. */
+void replicationNotifyDemoted(struct raft *r, raft_id id);
+
 #endif /* REPLICATION_H_ */

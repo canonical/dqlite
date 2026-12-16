@@ -455,3 +455,137 @@ TEST(raft_assign, demoteLeaderToSpare, setUp, tearDown, 0, NULL)
     munit_assert_int(CLUSTER_LEADER, !=, 0);
     return MUNIT_OK;
 }
+
+/* Grow the cluster to 3 voters, with pre-vote enabled as dqlite does. */
+#define THREE_VOTERS                                               \
+    do {                                                           \
+        unsigned i_;                                               \
+        GROW;                                                      \
+        for (i_ = 0; i_ < CLUSTER_N; i_++) {                       \
+            raft_set_pre_vote(CLUSTER_RAFT(i_), true);             \
+        }                                                          \
+        ADD(0, 3);                                                 \
+        {                                                          \
+            ASSIGN(0, 3, RAFT_VOTER);                              \
+        }                                                          \
+        CLUSTER_STEP_UNTIL_ELAPSED(1000);                          \
+    } while (0)
+
+/* Role that the server at index I has for itself. */
+static int ownRole(struct raft *raft)
+{
+    unsigned i;
+    for (i = 0; i < raft->configuration.n; i++) {
+        if (raft->configuration.servers[i].id == raft->id) {
+            return raft->configuration.servers[i].role;
+        }
+    }
+    return -1;
+}
+
+#define ASSERT_LEARNED_SPARE(I)                                       \
+    do {                                                              \
+        munit_assert_int(ownRole(CLUSTER_RAFT(I)), ==, RAFT_SPARE);   \
+        munit_assert_int(CLUSTER_STATE(I), ==, RAFT_FOLLOWER);        \
+    } while (0)
+
+/* A voter demoted to spare learns about its own demotion, and the leader stops
+ * replicating to it once it has. */
+TEST(raft_assign, demoteVoterToSpare, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    raft_index last_index;
+    unsigned i;
+    THREE_VOTERS;
+
+    ASSIGN(0, 3, RAFT_SPARE);
+    /* Sooner than the demotee would start an election. */
+    CLUSTER_STEP_UNTIL_ELAPSED(500);
+    ASSERT_LEARNED_SPARE(2);
+
+    last_index = raft_last_index(CLUSTER_RAFT(2));
+    for (i = 0; i < 5; i++) {
+        CLUSTER_MAKE_PROGRESS;
+    }
+    CLUSTER_STEP_UNTIL_ELAPSED(2000);
+    munit_assert_ullong(raft_last_index(CLUSTER_RAFT(2)), ==, last_index);
+
+    return MUNIT_OK;
+}
+
+/* The leader stops replicating to the demoted server also when new entries keep
+ * being appended. */
+TEST(raft_assign, demoteVoterToSpareWhileWriting, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    struct raft_apply reqs[80];
+    raft_index last_index = 0;
+    unsigned i;
+    THREE_VOTERS;
+
+    ASSIGN_SUBMIT(0, 3, RAFT_SPARE);
+    for (i = 0; i < 80; i++) {
+        if (i == 40) {
+            last_index = raft_last_index(CLUSTER_RAFT(2));
+        }
+        CLUSTER_APPLY_ADD_X(0, &reqs[i], 1, NULL);
+        CLUSTER_STEP_UNTIL_ELAPSED(5);
+    }
+    ASSERT_LEARNED_SPARE(2);
+    munit_assert_ullong(raft_last_index(CLUSTER_RAFT(2)), ==, last_index);
+
+    ASSIGN_WAIT;
+    CLUSTER_STEP_UNTIL_ELAPSED(2000);
+
+    return MUNIT_OK;
+}
+
+/* A voter that is unreachable while being demoted learns about it once it is
+ * reachable again. */
+TEST(raft_assign, demoteOfflineVoterToSpare, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    THREE_VOTERS;
+
+    CLUSTER_SATURATE_BOTHWAYS(0, 2);
+    CLUSTER_SATURATE_BOTHWAYS(1, 2);
+    ASSIGN(0, 3, RAFT_SPARE);
+    CLUSTER_STEP_UNTIL_ELAPSED(5000);
+    munit_assert_int(ownRole(CLUSTER_RAFT(2)), ==, RAFT_VOTER);
+
+    CLUSTER_DESATURATE_BOTHWAYS(0, 2);
+    CLUSTER_DESATURATE_BOTHWAYS(1, 2);
+    CLUSTER_STEP_UNTIL_ELAPSED(10000);
+    ASSERT_LEARNED_SPARE(2);
+
+    return MUNIT_OK;
+}
+
+/* Like the previous test, but leadership changes while the demoted voter is
+ * unreachable: the new leader notices its pre-vote requests. */
+TEST(raft_assign, demoteOfflineVoterThenChangeLeader, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    struct raft_transfer transfer;
+    THREE_VOTERS;
+
+    CLUSTER_SATURATE_BOTHWAYS(0, 2);
+    CLUSTER_SATURATE_BOTHWAYS(1, 2);
+    ASSIGN(0, 3, RAFT_SPARE);
+    CLUSTER_STEP_UNTIL_ELAPSED(2000);
+    /* The election helpers don't work with a campaigning node around. */
+    munit_assert_int(raft_transfer(CLUSTER_RAFT(0), &transfer, 2, NULL), ==,
+                     0);
+    CLUSTER_STEP_UNTIL_HAS_LEADER(2000);
+    CLUSTER_STEP_UNTIL_ELAPSED(2000);
+    munit_assert_int(CLUSTER_LEADER, ==, 1);
+    munit_assert_int(ownRole(CLUSTER_RAFT(2)), ==, RAFT_VOTER);
+
+    CLUSTER_DESATURATE_BOTHWAYS(0, 2);
+    CLUSTER_DESATURATE_BOTHWAYS(1, 2);
+    CLUSTER_STEP_UNTIL_ELAPSED(10000);
+    ASSERT_LEARNED_SPARE(2);
+    munit_assert_int(CLUSTER_LEADER, ==, 1);
+
+    return MUNIT_OK;
+}
