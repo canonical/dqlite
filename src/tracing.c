@@ -67,7 +67,13 @@ static pid_t tracerPidCached;
 */
 static inline pid_t gettidImpl(void)
 {
-	return (pid_t)syscall(SYS_gettid);
+	/* A thread's kernel task ID is stable for its entire lifetime. */
+	static _Thread_local pid_t tid;
+
+	if (tid == 0) {
+		tid = (pid_t)syscall(SYS_gettid);
+	}
+	return tid;
 }
 
 static inline void tracerEmit(const char *file,
