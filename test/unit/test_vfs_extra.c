@@ -844,7 +844,7 @@ TEST(vfs_extra, followerApplyUri, setUpUri, tearDownUri, 0, NULL)
 {
 	struct fixture *f = data;
 	const char *uri = "file:test%2edb?mode=rwc";
-	const char *alias = "file:test.db?mode=rwc";
+	const char *alias = "file:test.db?mode=rwc&vfs=2";
 	sqlite3 *leader;
 	sqlite3 *reader;
 	sqlite3_stmt *stmt;
@@ -1125,6 +1125,94 @@ TEST(vfs_extra, followerApplyUriDisabled, setUpNoUri, tearDownUri, 0, NULL)
 	FINALIZE(stmt);
 	CLOSE(reader);
 	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerUriSelectsAnotherVfs, setUpUri, tearDownUri, 0, NULL)
+{
+	struct fixture *f = data;
+	struct vfsConfig config = {
+		.name = "3",
+		.page_size = DB_PAGE_SIZE,
+		.checkpoint_threshold = 1000,
+	};
+	sqlite3_vfs other_vfs;
+	const char *uri = "file:test.db?vfs=3";
+	sqlite3 *leader;
+	sqlite3 *conn;
+	sqlite3_stmt *stmt;
+	struct vfsTransaction tx;
+	bool deleted = false;
+	int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+	int rv = VfsInit(&other_vfs, &config);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	rv = sqlite3_vfs_register(&other_vfs, 0);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	VfsDeleteHook(&other_vfs, deleteHook, &deleted);
+
+	OPEN("1", leader);
+	rv = sqlite3_open_v2(uri, &conn, flags, "2");
+	munit_assert_int(rv, ==, SQLITE_OK);
+	munit_assert_int(VfsRememberFilename(&f->vfs[1], uri, conn), ==,
+			 SQLITE_OK);
+	CLOSE(conn);
+	munit_assert_false(VfsFilenameKnownToMatch(&f->vfs[1], uri, VFS_PATH));
+	countedOpen = other_vfs.xOpen;
+	other_vfs.xOpen = countOpen;
+	mainOpens = 0;
+
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	munit_assert_int(VfsApplyFollower(&f->vfs[1], uri, &tx), ==, SQLITE_OK);
+	DONE(tx);
+	munit_assert_false(VfsFilenameKnownToMatch(&f->vfs[1], uri, VFS_PATH));
+	EXEC(leader, "INSERT INTO test VALUES(42)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	munit_assert_int(VfsApplyFollower(&f->vfs[1], uri, &tx), ==, SQLITE_OK);
+	DONE(tx);
+	munit_assert_uint(mainOpens, ==, 2);
+	int exists;
+	rv = f->vfs[1].xAccess(&f->vfs[1], VFS_PATH, SQLITE_ACCESS_EXISTS,
+			       &exists);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	munit_assert_int(exists, ==, 0);
+	rv = sqlite3_open_v2(uri, &conn, flags, "2");
+	munit_assert_int(rv, ==, SQLITE_OK);
+	PREPARE(conn, stmt, "SELECT n FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 42);
+	FINALIZE(stmt);
+	CLOSE(conn);
+
+	rv = sqlite3_exec(leader,
+			  "BEGIN IMMEDIATE; PRAGMA delete_database; COMMIT",
+			  NULL, NULL, NULL);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	munit_assert_int(VfsApplyFollower(&f->vfs[1], uri, &tx), ==, SQLITE_OK);
+	DONE(tx);
+	munit_assert_true(deleted);
+	CLOSE(leader);
+
+	OPEN("1", leader);
+	EXEC(leader, "CREATE TABLE replacement(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	munit_assert_int(VfsApplyFollower(&f->vfs[1], uri, &tx), ==, SQLITE_OK);
+	DONE(tx);
+	rv = sqlite3_open_v2(uri, &conn, flags, "2");
+	munit_assert_int(rv, ==, SQLITE_OK);
+	PREPARE(conn, stmt, "SELECT * FROM replacement");
+	STEP(stmt, SQLITE_DONE);
+	FINALIZE(stmt);
+	CLOSE(conn);
+	CLOSE(leader);
+	rv = sqlite3_vfs_unregister(&other_vfs);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	VfsClose(&other_vfs);
 	return MUNIT_OK;
 }
 

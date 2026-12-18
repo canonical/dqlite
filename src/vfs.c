@@ -3075,7 +3075,12 @@ int VfsRememberFilename(sqlite3_vfs *vfs, const char *filename, sqlite3 *conn)
 	    file->pMethods != &vfsMainFileMethods) {
 		return rv != SQLITE_OK ? rv : SQLITE_CANTOPEN;
 	}
-	struct vfsDatabase *database = ((struct vfsMainFile *)file)->database;
+	struct vfsMainFile *f = (struct vfsMainFile *)file;
+	if (f->vfs != v) {
+		/* Only the owning VFS can invalidate a cached database. */
+		return SQLITE_OK;
+	}
+	struct vfsDatabase *database = f->database;
 	struct vfsAlias *alias = vfsAliasLookup(v, filename);
 	if (alias != NULL) {
 		alias->database = database;
@@ -3113,7 +3118,14 @@ int VfsApplyFollower(sqlite3_vfs *vfs,
 			sqlite3_close(conn);
 			return rv != SQLITE_OK ? rv : SQLITE_CANTOPEN;
 		}
-		database = ((struct vfsMainFile *)file)->database;
+		struct vfsMainFile *f = (struct vfsMainFile *)file;
+		if (f->vfs != v) {
+			/* Keep foreign databases connection-backed. */
+			rv = VfsApply(conn, transaction);
+			sqlite3_close(conn);
+			return rv;
+		}
+		database = f->database;
 		if (uri) {
 			rv = VfsRememberFilename(vfs, filename, conn);
 			if (rv != SQLITE_OK) {
