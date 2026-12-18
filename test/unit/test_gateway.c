@@ -3475,6 +3475,120 @@ TEST_CASE(dump, checkpointed, NULL)
 
 /******************************************************************************
  *
+ * failure_domain
+ *
+ ******************************************************************************/
+
+struct failure_domain_fixture {
+	FIXTURE;
+};
+
+TEST_SUITE(failure_domain);
+TEST_SETUP(failure_domain)
+{
+	struct failure_domain_fixture *f = munit_malloc(sizeof *f);
+	SETUP;
+	CLUSTER_ELECT(0);
+	return f;
+}
+
+TEST_TEAR_DOWN(failure_domain)
+{
+	struct failure_domain_fixture *f = data;
+	TEAR_DOWN;
+	free(f);
+}
+
+static void assertMetadata(struct failure_domain_fixture *f,
+			   uint64_t domain,
+			   uint64_t weight)
+{
+	struct request_describe request = {
+		.format = DQLITE_REQUEST_DESCRIBE_FORMAT_V0,
+	};
+	struct response_metadata response;
+	ENCODE(&request, describe);
+	HANDLE(DESCRIBE);
+	ASSERT_CALLBACK(0, METADATA);
+	DECODE(&response, metadata);
+	munit_assert_uint64(response.failure_domain, ==, domain);
+	munit_assert_uint64(response.weight, ==, weight);
+}
+
+/* Both remaining voters are needed to commit the transaction. */
+TEST_CASE(failure_domain, follower, NULL)
+{
+	struct failure_domain_fixture *f = data;
+	struct request_weight weight = {.weight = 42};
+	struct request_failure_domain request;
+	const uint64_t domains[] = {UINT64_MAX, UINT64_MAX, 0};
+	(void)params;
+
+	CLUSTER_DISCONNECT(0, 2);
+	OPEN;
+	EXEC_SQL("BEGIN");
+	EXEC_SQL("CREATE TABLE test (n INTEGER)");
+
+	SELECT(1);
+	ENCODE(&weight, weight);
+	HANDLE(WEIGHT);
+	ASSERT_CALLBACK(0, EMPTY);
+
+	for (size_t i = 0; i < sizeof domains / sizeof domains[0]; i++) {
+		request.failure_domain = domains[i];
+		ENCODE(&request, failure_domain);
+		HANDLE(FAILURE_DOMAIN);
+		ASSERT_CALLBACK(0, EMPTY);
+		munit_assert_int(f->context->schema, ==, 0);
+		assertMetadata(f, domains[i], 42);
+
+		SELECT(0);
+		assertMetadata(f, 0, 0);
+		SELECT(1);
+	}
+
+	SELECT(0);
+	EXEC_SQL("INSERT INTO test VALUES (1)");
+	EXEC_SQL("COMMIT");
+	return MUNIT_OK;
+}
+
+TEST_CASE(failure_domain, invalid, NULL)
+{
+	struct failure_domain_fixture *f = data;
+	struct request_failure_domain request = {.failure_domain = 7};
+	(void)params;
+
+	ENCODE(&request, failure_domain);
+	HANDLE(FAILURE_DOMAIN);
+	ASSERT_CALLBACK(0, EMPTY);
+
+	request.failure_domain = 9;
+	ENCODE(&request, failure_domain);
+	HANDLE_SCHEMA_STATUS(DQLITE_REQUEST_FAILURE_DOMAIN, 1, 0);
+	ASSERT_CALLBACK(DQLITE_PARSE, FAILURE);
+	ASSERT_FAILURE(DQLITE_PARSE, "unrecognized schema version");
+	assertMetadata(f, 7, 0);
+
+	/* A missing domain is a decode error, not a request to clear it. */
+	buffer__reset(f->buf1);
+	HANDLE_STATUS(DQLITE_REQUEST_FAILURE_DOMAIN, DQLITE_PARSE);
+	munit_assert_false(f->context->invoked);
+	assertMetadata(f, 7, 0);
+
+	ENCODE(&request, failure_domain);
+	char *extra = buffer__advance(f->buf1, SERIALIZE__WORD_SIZE);
+	munit_assert_ptr_not_null(extra);
+	uint64__encode(&request.failure_domain, &extra);
+	HANDLE(FAILURE_DOMAIN);
+	ASSERT_CALLBACK(DQLITE_PARSE, FAILURE);
+	ASSERT_FAILURE(DQLITE_PARSE, "unexpected failure domain data");
+	assertMetadata(f, 7, 0);
+	return MUNIT_OK;
+}
+
+/******************************************************************************
+ *
  * invalid
  *
  ******************************************************************************/

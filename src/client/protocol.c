@@ -948,6 +948,16 @@ int clientSendWeight(struct client_proto *c,
 	return 0;
 }
 
+int clientSendFailureDomain(struct client_proto *c,
+			    uint64_t failure_domain,
+			    struct client_context *context)
+{
+	tracef("client send failure domain %" PRIu64, failure_domain);
+	struct request_failure_domain request = {.failure_domain = failure_domain};
+	REQUEST(failure_domain, FAILURE_DOMAIN, 0);
+	return 0;
+}
+
 int clientRecvServer(struct client_proto *c,
 		     uint64_t *id,
 		     char **address,
