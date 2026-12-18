@@ -52,19 +52,6 @@ static int apply_frames(struct fsm *f, const struct command_frames *c)
 		return rv;
 	}
 
-	sqlite3 *conn = NULL;
-	if (db->active_leader != NULL) {
-		/* Leader transaction */
-		conn = db->active_leader->conn;
-	} else {
-		/* Follower transaction */
-		rv = db__open(db, &conn);
-		if (rv != 0) {
-			tracef("open follower failed %d", rv);
-			return rv;
-		}
-	}
-
 	/* The commit marker must be set as otherwise this must be an
 	 * upgrade from V1, which is not supported anymore. */
 	if (!c->is_commit) {
@@ -77,7 +64,11 @@ static int apply_frames(struct fsm *f, const struct command_frames *c)
 		.page_numbers = c->frames.page_numbers,
 		.pages = c->frames.pages,
 	};
-	rv = VfsApply(conn, &transaction);
+	if (db->active_leader != NULL) {
+		rv = VfsApply(db->active_leader->conn, &transaction);
+	} else {
+		rv = VfsApplyFollower(db->vfs, db->filename, &transaction);
+	}
 	if (rv != 0) {
 		tracef("VfsApply failed %d", rv);
 		rv = rv == SQLITE_BUSY ? RAFT_BUSY : RAFT_IOERR;
@@ -85,9 +76,6 @@ static int apply_frames(struct fsm *f, const struct command_frames *c)
 	}
 
 error:
-	if (db->active_leader == NULL) {
-		sqlite3_close(conn);
-	}
 	sqlite3_free(c->frames.page_numbers);
 	sqlite3_free(c->frames.pages);
 	return rv;

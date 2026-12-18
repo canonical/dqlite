@@ -163,6 +163,37 @@ static void tearDownRestorePendingByte(void *data)
 		munit_assert_int(_rv, ==, 0);                         \
 	} while (0)
 
+#define APPLY_FOLLOWER(VFS, TX)                                   \
+	do {                                                      \
+		int _rv = VfsApplyFollower(VFS, VFS_PATH, &(TX)); \
+		munit_assert_int(_rv, ==, SQLITE_OK);             \
+	} while (0)
+
+static int (
+    *countedOpen)(sqlite3_vfs *, const char *, sqlite3_file *, int, int *);
+static unsigned mainOpens;
+
+static int countOpen(sqlite3_vfs *vfs,
+		     const char *filename,
+		     sqlite3_file *file,
+		     int flags,
+		     int *out_flags)
+{
+	if (flags & SQLITE_OPEN_MAIN_DB) {
+		mainOpens++;
+	}
+	return countedOpen(vfs, filename, file, flags, out_flags);
+}
+
+static void countFollowerOpens(struct fixture *f)
+{
+	mainOpens = 0;
+	countedOpen = f->vfs[1].xOpen;
+	f->vfs[1].xOpen = countOpen;
+}
+
+static void deleteHook(void *data, const char *name);
+
 /* Abort a transaction on the given VFS. */
 #define ABORT(DB)                             \
 	do {                                  \
@@ -708,6 +739,325 @@ TEST(vfs_extra, firstApplyOnDifferentVfs, setUp, tearDown, 0, NULL)
 	FINALIZE(stmt);
 	CLOSE(db1);
 
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerApplyWithoutConnections, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	sqlite3 *reader;
+	sqlite3_stmt *stmt;
+	struct vfsTransaction tx;
+
+	OPEN("1", leader);
+	countFollowerOpens(f);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	munit_assert_uint(mainOpens, ==, 1);
+
+	OPEN("2", reader);
+	PREPARE(reader, stmt, "SELECT count(*) FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 0);
+	FINALIZE(stmt);
+	unsigned before = mainOpens;
+	for (int i = 0; i < 20; i++) {
+		EXEC(leader, "INSERT INTO test VALUES(1)");
+		POLL(leader, tx);
+		APPLY(leader, tx);
+		APPLY_FOLLOWER(&f->vfs[1], tx);
+		DONE(tx);
+	}
+	munit_assert_uint(mainOpens, ==, before);
+	PREPARE(reader, stmt, "SELECT count(*) FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 20);
+	FINALIZE(stmt);
+	EXEC(leader, "CREATE TABLE another(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	munit_assert_uint(mainOpens, ==, before);
+	PREPARE(reader, stmt, "SELECT * FROM another");
+	STEP(stmt, SQLITE_DONE);
+	FINALIZE(stmt);
+	CLOSE(reader);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerApplyInitializesEmptyDatabase, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	struct vfsTransaction tx;
+	sqlite3_file *file = sqlite3_malloc(f->vfs[1].szOsFile);
+	munit_assert_not_null(file);
+	int flags =
+	    SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+	int rv = f->vfs[1].xOpen(&f->vfs[1], VFS_PATH, file, flags, NULL);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	munit_assert_int(file->pMethods->xClose(file), ==, SQLITE_OK);
+	sqlite3_free(file);
+
+	OPEN("1", leader);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	countFollowerOpens(f);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	munit_assert_uint(mainOpens, ==, 1);
+	DONE(tx);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerCheckpoint, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	sqlite3 *reader;
+	sqlite3_stmt *stmt;
+	struct vfsTransaction tx;
+
+	OPEN("1", leader);
+	countFollowerOpens(f);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	f->conf[1].checkpoint_threshold = 1;
+
+	EXEC(leader, "INSERT INTO test VALUES(42)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	unsigned before = mainOpens;
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	munit_assert_uint(mainOpens, ==, before + 1);
+	DONE(tx);
+
+	OPEN("2", reader);
+	PREPARE(reader, stmt, "SELECT n FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 42);
+	FINALIZE(stmt);
+	CLOSE(reader);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerApplyBusy, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	sqlite3 *writer;
+	struct vfsTransaction tx;
+
+	OPEN("1", leader);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+
+	OPEN("2", writer);
+	EXEC(writer, "BEGIN IMMEDIATE");
+	EXEC(leader, "INSERT INTO test VALUES(42)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	int rv = VfsApplyFollower(&f->vfs[1], VFS_PATH, &tx);
+	munit_assert_int(rv, ==, SQLITE_BUSY);
+	EXEC(writer, "ROLLBACK");
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	CLOSE(writer);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerApplyAllocationFailure, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	struct vfsTransaction tx;
+
+	OPEN("1", leader);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	EXEC(leader, "INSERT INTO test VALUES(42)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	test_heap_fault_config(0, 1);
+	test_heap_fault_enable();
+	int rv = VfsApplyFollower(&f->vfs[1], VFS_PATH, &tx);
+	munit_assert_int(rv, !=, SQLITE_OK);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerCheckpointBusyReader, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	sqlite3 *reader;
+	sqlite3_stmt *stmt;
+	struct vfsTransaction tx;
+
+	OPEN("1", leader);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	OPEN("2", reader);
+	EXEC(reader, "BEGIN");
+	PREPARE(reader, stmt, "SELECT count(*) FROM test");
+	STEP(stmt, SQLITE_ROW);
+	FINALIZE(stmt);
+
+	f->conf[1].checkpoint_threshold = 1;
+	countFollowerOpens(f);
+	EXEC(leader, "INSERT INTO test VALUES(42)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	munit_assert_uint(mainOpens, ==, 1);
+	EXEC(reader, "COMMIT");
+
+	EXEC(leader, "INSERT INTO test VALUES(43)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	munit_assert_uint(mainOpens, ==, 2);
+	PREPARE(reader, stmt, "SELECT sum(n) FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 85);
+	FINALIZE(stmt);
+	CLOSE(reader);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerApplyAfterRestore, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	sqlite3 *follower;
+	sqlite3_stmt *stmt;
+	struct vfsTransaction tx;
+	struct vfsSnapshot snapshot;
+
+	OPEN("1", leader);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	DONE(tx);
+	munit_assert_int(VfsCheckpoint(leader), ==, SQLITE_OK);
+	munit_assert_int(VfsAcquireSnapshot(leader, &snapshot), ==, SQLITE_OK);
+	OPEN("2", follower);
+	munit_assert_int(VfsRestore(follower, &snapshot), ==, SQLITE_OK);
+	munit_assert_int(VfsReleaseSnapshot(leader, &snapshot), ==, SQLITE_OK);
+	CLOSE(follower);
+
+	countFollowerOpens(f);
+	EXEC(leader, "INSERT INTO test VALUES(42)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	munit_assert_uint(mainOpens, ==, 0);
+	OPEN("2", follower);
+	PREPARE(follower, stmt, "SELECT n FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 42);
+	FINALIZE(stmt);
+	CLOSE(follower);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerDeleteAndRecreate, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	struct vfsTransaction tx;
+	bool deleted = false;
+
+	OPEN("1", leader);
+	countFollowerOpens(f);
+	VfsDeleteHook(&f->vfs[1], deleteHook, &deleted);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+
+	f->conf[1].checkpoint_threshold = 1;
+	int rv = sqlite3_exec(leader,
+			      "BEGIN IMMEDIATE; PRAGMA delete_database; COMMIT",
+			      NULL, NULL, NULL);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	unsigned before = mainOpens;
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	munit_assert_true(deleted);
+	munit_assert_uint(mainOpens, ==, before);
+	CLOSE(leader);
+
+	OPEN("1", leader);
+	EXEC(leader, "CREATE TABLE replacement(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	munit_assert_uint(mainOpens, ==, before + 1);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerDeleteWithOpenReader, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	sqlite3 *reader;
+	struct vfsTransaction tx;
+	bool deleted = false;
+
+	OPEN("1", leader);
+	VfsDeleteHook(&f->vfs[1], deleteHook, &deleted);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	OPEN("2", reader);
+	int rv = sqlite3_exec(leader,
+			      "BEGIN IMMEDIATE; PRAGMA delete_database; COMMIT",
+			      NULL, NULL, NULL);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	munit_assert_false(deleted);
+	CLOSE(reader);
+	munit_assert_true(deleted);
+	CLOSE(leader);
 	return MUNIT_OK;
 }
 

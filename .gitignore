@@ -22,6 +22,7 @@ coverage/
 coverage.info
 unit-test
 integration-test
+follower-apply-benchmark
 dqlite.pc
 libtool
 stamp-h*

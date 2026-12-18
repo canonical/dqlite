@@ -1281,40 +1281,28 @@ struct vfsMainFile {
 
 static uint32_t vfsDatabaseNumPages(struct vfsDatabase *database, bool use_wal);
 
-static int vfsMainFileClose(sqlite3_file *file)
+static bool vfsFinalizeDatabase(struct vfs *vfs, struct vfsDatabase *database)
 {
-	/* == Safety==
-	 * This method can only run in the libuv loop thread. This means that in
-	 * the meanwhile no new connection can happen and no
-	 * VfsPoll/VfsAbort/VfsCheckpoint/VfsApply can happen. */
-	struct vfsMainFile *f = (struct vfsMainFile *)file;
-
-	PRE(f->database->open_count > 0);
-	f->database->open_count--;
-	if (f->database->open_count > 0) {
-		/* Some other connection is still open, no need to run any
-		 * finalizer here. */
-		return SQLITE_OK;
+	if (database->open_count > 0) {
+		return false;
 	}
 
-	PRE(f->database->shm.lock[VFS__WAL_WRITE_LOCK] == 0);
-	PRE(f->database->wal.n_tx == 0);
+	PRE(database->shm.lock[VFS__WAL_WRITE_LOCK] == 0);
+	PRE(database->wal.n_tx == 0);
 
-	/* This was the last open connection for this database. It is
-	 * possible now to run finalizers for this database. */
-	if (vfsDatabaseNumPages(f->database, true) != 1) {
+	if (vfsDatabaseNumPages(database, true) != 1) {
 		/* A deleted database only has 1 page. */
-		return SQLITE_OK;
+		return false;
 	}
 
 	/* A deleted database has the in-header size set to 0. */
 	uint8_t *header;
-	if (f->database->wal.n_frames == 0) {
-		dqlite_assert(f->database->n_pages > 0);
-		header = f->database->pages[0];
+	if (database->wal.n_frames == 0) {
+		dqlite_assert(database->n_pages > 0);
+		header = database->pages[0];
 	} else {
 		struct vfsFrame *frame =
-		    f->database->wal.frames[f->database->wal.n_frames - 1];
+		    database->wal.frames[database->wal.n_frames - 1];
 		PRE(vfsFrameGetPageNumber(frame) == 1);
 		header = frame->page;
 	}
@@ -1323,11 +1311,22 @@ static int vfsMainFileClose(sqlite3_file *file)
 	 * alive and it must not be removed */
 	uint32_t in_header_size = ByteGetBe32(&header[VFS__IN_HEADER_DATABASE_SIZE_OFFSET]);
 	if (in_header_size != 0) {
-		return SQLITE_OK;
+		return false;
 	}
 
-	int rv = vfsDeleteDatabase(f->vfs, f->database);
+	int rv = vfsDeleteDatabase(vfs, database);
 	dqlite_assert(rv == SQLITE_OK);
+	return true;
+}
+
+static int vfsMainFileClose(sqlite3_file *file)
+{
+	/* Close and apply run on the libuv loop thread. */
+	struct vfsMainFile *f = (struct vfsMainFile *)file;
+
+	PRE(f->database->open_count > 0);
+	f->database->open_count--;
+	vfsFinalizeDatabase(f->vfs, f->database);
 	return SQLITE_OK;
 }
 
@@ -2904,45 +2903,50 @@ static void vfsInvalidateWalIndexHeader(struct vfsDatabase *d)
 
 static int vfsCheckpoint(sqlite3 *conn, struct vfsMainFile *f);
 
-int VfsApply(sqlite3 *conn, const struct vfsTransaction *transaction)
+static int vfsApply(struct vfsDatabase *database,
+		    struct vfsMainFile *f,
+		    const struct vfsTransaction *transaction,
+		    unsigned checkpoint_threshold,
+		    bool *checkpoint)
 {
-	sqlite3_file *file;
-	struct vfsMainFile *f;
 	int rv;
 
-	rv = sqlite3_file_control(conn, NULL, SQLITE_FCNTL_FILE_POINTER, &file);
-	dqlite_assert(rv == SQLITE_OK);
-	f = (struct vfsMainFile*)file;
-	tracef("vfs apply on %s %u pages", f->database->name, transaction->n_pages);
+	tracef("vfs apply on %s %u pages", database->name,
+	       transaction->n_pages);
 
-	
-	if (f->state != POLLED) {
+	bool polled = f != NULL && f->state == POLLED;
+	if (!polled) {
 		/* If this connection wasn't the one originating the transaction and there is 
 		* another on-going write transaction it is not possible to change the underlying 
 		* WAL object as that would cause corruption of the database. */
-		rv = vfsShmLock(&f->database->shm, VFS__WAL_WRITE_LOCK, 1, true);
+		rv = vfsShmLock(&database->shm, VFS__WAL_WRITE_LOCK, 1, true);
 		if (rv != SQLITE_OK) {
 			return rv;
 		}
 	}
-	PRE(f->database->shm.lock[VFS__WAL_WRITE_LOCK] < 0);
+	PRE(database->shm.lock[VFS__WAL_WRITE_LOCK] < 0);
 
 	/* If there's no page size set in the WAL header, it must mean that WAL
 	 * file was never written. In that case we need to initialize the WAL
 	 * header. */
-	if (vfsWalGetPageSize(&f->database->wal) == 0) {
-		vfsWalStartHeader(&f->database->wal, vfsDatabaseGetPageSize(f->database));
+	if (vfsWalGetPageSize(&database->wal) == 0) {
+		vfsWalStartHeader(&database->wal,
+				  vfsDatabaseGetPageSize(database));
 	}
 
-	rv = vfsWalAppend(f->database, transaction);
+	rv = vfsWalAppend(database, transaction);
 	if (rv != 0) {
 		tracef("wal append failed rv:%d n_pages:%u n:%u", rv,
-		       f->database->n_pages, transaction->n_pages);
+		       database->n_pages, transaction->n_pages);
+		if (!polled) {
+			vfsShmUnlock(&database->shm, VFS__WAL_WRITE_LOCK, 1,
+				     true);
+		}
 		return rv;
 	}
 
 	/* While holding the lock, check if a checkpoint should be attempted */
-	bool checkpoint = f->database->wal.n_frames >= f->vfs->config->checkpoint_threshold;
+	*checkpoint = database->wal.n_frames >= checkpoint_threshold;
 
 	/* If this is the connection that originated this commit and on which
 	 * dqlite_vfs_poll() was called. The lock must be released and the WAL
@@ -2953,15 +2957,32 @@ int VfsApply(sqlite3 *conn, const struct vfsTransaction *transaction)
 	 * originated the transaction (this can happen for example when applying
 	 * a Raft barrier and replaying the Raft log in order to serve a request
 	 * of a newly connected client). */
-	if (f->state == POLLED) {
+	if (polled) {
 		PRE(f->exclMask & (1 << VFS__WAL_WRITE_LOCK));
-		vfsMainFileShmLock(file, VFS__WAL_WRITE_LOCK, 1, SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE);
+		vfsMainFileShmLock(&f->base, VFS__WAL_WRITE_LOCK, 1,
+				   SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE);
 		f->state = NORMAL;
 	} else {
-		if (f->database->shm.size > 0) {
-			vfsInvalidateWalIndexHeader(f->database);
+		if (database->shm.size > 0) {
+			vfsInvalidateWalIndexHeader(database);
 		}
-		vfsShmUnlock(&f->database->shm, VFS__WAL_WRITE_LOCK, 1, true);
+		vfsShmUnlock(&database->shm, VFS__WAL_WRITE_LOCK, 1, true);
+	}
+	return SQLITE_OK;
+}
+
+int VfsApply(sqlite3 *conn, const struct vfsTransaction *transaction)
+{
+	sqlite3_file *file;
+	int rv =
+	    sqlite3_file_control(conn, NULL, SQLITE_FCNTL_FILE_POINTER, &file);
+	dqlite_assert(rv == SQLITE_OK);
+	struct vfsMainFile *f = (struct vfsMainFile *)file;
+	bool checkpoint;
+	rv = vfsApply(f->database, f, transaction,
+		      f->vfs->config->checkpoint_threshold, &checkpoint);
+	if (rv != SQLITE_OK) {
+		return rv;
 	}
 
 	if (checkpoint) {
@@ -2973,6 +2994,68 @@ int VfsApply(sqlite3 *conn, const struct vfsTransaction *transaction)
 		}
 	}
 
+	return SQLITE_OK;
+}
+
+int VfsApplyFollower(sqlite3_vfs *vfs,
+		     const char *filename,
+		     const struct vfsTransaction *transaction)
+{
+	struct vfs *v = vfs->pAppData;
+	struct vfsDatabase *database = vfsDatabaseLookup(v, filename);
+	sqlite3 *conn = NULL;
+	int rv;
+
+	if (database == NULL || database->n_pages == 0) {
+		int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+			    SQLITE_OPEN_EXRESCODE;
+		rv = sqlite3_open_v2(filename, &conn, flags, vfs->zName);
+		if (rv != SQLITE_OK) {
+			sqlite3_close(conn);
+			return rv;
+		}
+		database = vfsDatabaseLookup(v, filename);
+		dqlite_assert(database != NULL);
+	}
+
+	bool checkpoint;
+	rv = vfsApply(database, NULL, transaction,
+		      v->config->checkpoint_threshold, &checkpoint);
+	if (rv != SQLITE_OK) {
+		if (conn != NULL) {
+			sqlite3_close(conn);
+		}
+		return rv;
+	}
+
+	/* A connectionless delete must run the same finalizer as the last
+	 * close. It can also remove the registry entry that owns filename. */
+	if (conn == NULL && vfsFinalizeDatabase(v, database)) {
+		return SQLITE_OK;
+	}
+
+	if (checkpoint && conn == NULL) {
+		int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+			    SQLITE_OPEN_EXRESCODE;
+		rv = sqlite3_open_v2(filename, &conn, flags, vfs->zName);
+		if (rv != SQLITE_OK) {
+			tracef("checkpoint open failed: %d", rv);
+			sqlite3_close(conn);
+			conn = NULL;
+		}
+	}
+	if (checkpoint && conn != NULL) {
+		rv = VfsCheckpoint(conn);
+		if (rv == SQLITE_BUSY) {
+			tracef("checkpoint: busy reader or writer");
+		} else if (rv != SQLITE_OK) {
+			tracef("checkpoint failed: %d", rv);
+		}
+	}
+
+	if (conn != NULL) {
+		sqlite3_close(conn);
+	}
 	return SQLITE_OK;
 }
 

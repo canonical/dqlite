@@ -42,6 +42,12 @@ int VfsPoll(sqlite3 *conn, struct vfsTransaction *transaction);
  * number of frames in the WAL exceedes the threshold */
 int VfsApply(sqlite3 *conn, const struct vfsTransaction *transaction);
 
+/* Apply a transaction not originating from a local connection. Like
+ * VfsApply and database close, this must run on the libuv loop thread. */
+int VfsApplyFollower(sqlite3_vfs *vfs,
+		     const char *filename,
+		     const struct vfsTransaction *transaction);
+
 /* Cancel a pending transaction. */
 int VfsAbort(sqlite3 *conn);
 

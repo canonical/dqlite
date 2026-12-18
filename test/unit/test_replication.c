@@ -422,6 +422,43 @@ static void fixture_exec(struct fixture *f, unsigned i)
 	raft_fixture_step_until(&f->cluster, executed, NULL, 1000);
 }
 
+static int (
+    *followerOpen)(sqlite3_vfs *, const char *, sqlite3_file *, int, int *);
+static unsigned followerMainOpens;
+
+static int countFollowerOpen(sqlite3_vfs *vfs,
+			     const char *filename,
+			     sqlite3_file *file,
+			     int flags,
+			     int *out_flags)
+{
+	if (flags & SQLITE_OPEN_MAIN_DB) {
+		followerMainOpens++;
+	}
+	return followerOpen(vfs, filename, file, flags, out_flags);
+}
+
+TEST(replication,
+     followerAppliesWithoutOpeningConnections,
+     setUp,
+     tearDown,
+     0,
+     NULL)
+{
+	struct fixture *f = data;
+	CLUSTER_ELECT(0);
+	EXEC_SQL(0, "CREATE TABLE test(n INT)");
+
+	sqlite3_vfs *vfs = &f->servers[1].vfs;
+	followerMainOpens = 0;
+	followerOpen = vfs->xOpen;
+	vfs->xOpen = countFollowerOpen;
+	for (int i = 0; i < 20; i++) {
+		EXEC_SQL(0, "INSERT INTO test VALUES(1)");
+	}
+	munit_assert_uint(followerMainOpens, ==, 0);
+	return MUNIT_OK;
+}
 
 TEST(replication, exec, setUp, tearDown, 0, NULL)
 {
