@@ -4,6 +4,11 @@
 
 /* Return the type code of the i'th column value.
  *
+ * Columns declared as DATETIME, DATE, TIMESTAMP or BOOLEAN get a dedicated
+ * type code, but only when the stored value has the matching storage class.
+ * SQLite's typing is dynamic, so any column can hold any kind of value: in
+ * that case report the value's own storage class, as for any other column.
+ *
  * TODO: find a better way to handle time types. */
 static int value_type(sqlite3_stmt *stmt, int i)
 {
@@ -20,13 +25,13 @@ static int value_type(sqlite3_stmt *stmt, int i)
 		    (strcasecmp(column_type_name, "TIMESTAMP") == 0)) {
 			if (type == SQLITE_INTEGER) {
 				type = DQLITE_UNIXTIME;
-			} else {
-				dqlite_assert(type == SQLITE_TEXT);
+			} else if (type == SQLITE_TEXT) {
 				type = DQLITE_ISO8601;
 			}
 		} else if (strcasecmp(column_type_name, "BOOLEAN") == 0) {
-			dqlite_assert(type == SQLITE_INTEGER);
-			type = DQLITE_BOOLEAN;
+			if (type == SQLITE_INTEGER) {
+				type = DQLITE_BOOLEAN;
+			}
 		}
 	}
 
