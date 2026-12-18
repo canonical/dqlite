@@ -483,15 +483,16 @@ static void vfsWalClose(struct vfsWal *w)
 /* Database-specific content */
 struct vfsDatabase
 {
-	char *name;         /* Database name. Read only. */
-	struct vfsShm shm;  /* Shared memory. */
-	struct vfsWal wal;  /* Associated WAL. */
+	char *name;        /* Database name. Read only. */
+	struct vfsShm shm; /* Shared memory. */
+	struct vfsWal wal; /* Associated WAL. */
 	int open_count; /* Number of (sqlite3) file descriptor opened for this
 			database. */
 
 	mtx_t mtx;
-	void **pages;       /* All database. */
-	unsigned n_pages;   /* Number of pages. */
+	void **pages;            /* All database. */
+	unsigned n_pages;        /* Number of pages. */
+	unsigned capacity_pages; /* Allocated slots in pages. */
 };
 
 /*
@@ -582,11 +583,27 @@ static int vfsDatabaseGetPage(struct vfsDatabase *d,
 	}
 
 	mtx_lock(&d->mtx);
-	void **pages = sqlite3_realloc64(d->pages, sizeof *pages * pgno);
-	if (pages == NULL) {
-		rc = SQLITE_NOMEM;
-		goto err_after_vfs_page_create;
+	if (pgno > d->capacity_pages) {
+		unsigned capacity = d->capacity_pages == 0
+		    ? 1
+		    : d->capacity_pages;
+		while (capacity < pgno) {
+			if (capacity > UINT_MAX / 2) {
+				capacity = pgno;
+				break;
+			}
+			capacity *= 2;
+		}
+		void **pages = sqlite3_realloc64(
+		    d->pages, sizeof *pages * capacity);
+		if (pages == NULL) {
+			rc = SQLITE_NOMEM;
+			goto err_after_vfs_page_create;
+		}
+		d->pages = pages;
+		d->capacity_pages = capacity;
 	}
+	void **pages = d->pages;
 
 	pages[pgno - 1] = *page;
 
@@ -704,13 +721,12 @@ static int vfsDatabaseTruncate(struct vfsDatabase *d, sqlite_int64 size)
 		cursor++;
 	}
 
-	/* Shrink the page array, possibly to 0. */
-	void **pages = sqlite3_realloc64(d->pages, sizeof *d->pages * n_pages);
-	if (pages != NULL || n_pages == 0) {
-		/* Failing to shrink will not release memory, but that memory could be
-		 * reused later: it is not an error to hold a bigger memory segment than
-		 * we need (and likely to happen nevertheless). */
-		d->pages = pages;
+	/* Retain the page array allocation so it can be reused if the
+	 * database grows again. Only release it when emptying the database. */
+	if (n_pages == 0) {
+		sqlite3_free(d->pages);
+		d->pages = NULL;
+		d->capacity_pages = 0;
 	}
 
 	/* Update the page count. */
@@ -3156,6 +3172,7 @@ static int vfsDatabaseRestore(struct vfsDatabase *d, const struct vfsSnapshot *s
 
 	d->pages = pages;
 	d->n_pages = (unsigned)snapshot->page_count;
+	d->capacity_pages = (unsigned)snapshot->page_count;
 
 	return SQLITE_OK;
 }
