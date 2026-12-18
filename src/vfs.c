@@ -378,10 +378,12 @@ struct vfsWal
 	 * WRITE lock. They don't need synchronization as such */
 	struct vfsFrame **tx; /* Frames added by a transaction. */
 	unsigned n_tx;        /* Number of added frames. */
+	unsigned capacity_tx; /* Allocated slots in tx. */
 
 	mtx_t mtx;                /* Lock for fields below. */
 	struct vfsFrame **frames; /* All frames committed. */
 	unsigned n_frames;        /* Number of committed frames. */
+	unsigned capacity_frames; /* Allocated slots in frames. */
 };
 
 /* Initialize a new WAL object. */
@@ -463,6 +465,7 @@ static void vfsWalTruncate(struct vfsWal *w)
 
 	w->frames = NULL;
 	w->n_frames = 0;
+	w->capacity_frames = 0;
 	mtx_unlock(&w->mtx);
 }
 
@@ -475,6 +478,7 @@ static void vfsWalClose(struct vfsWal *w)
 	sqlite3_free(w->tx);
 	w->tx = NULL;
 	w->n_tx = 0;
+	w->capacity_tx = 0;
 
 	vfsWalTruncate(w);
 	mtx_destroy(&w->mtx);
@@ -1173,15 +1177,22 @@ static int vfsWalFileWrite(sqlite3_file* file, const void* buf, int amount, sqli
 			if (frame == NULL) {
 				return SQLITE_NOMEM;
 			}
-			/* TODO: use a capacity so that we don't reallocate for every frame */
-			struct vfsFrame **new_tx = sqlite3_realloc(
-			    f->database->wal.tx, (int)(sizeof(*new_tx) * new_n_tx));
-			if (new_tx == NULL) {
-				vfsFrameDestroy(frame);
-				return SQLITE_NOMEM;
+			if (new_n_tx > f->database->wal.capacity_tx) {
+				unsigned new_capacity =
+				    f->database->wal.capacity_tx == 0
+					? 1
+					: f->database->wal.capacity_tx * 2;
+				struct vfsFrame **new_tx = sqlite3_realloc64(
+				    f->database->wal.tx,
+				    sizeof(*new_tx) * new_capacity);
+				if (new_tx == NULL) {
+					vfsFrameDestroy(frame);
+					return SQLITE_NOMEM;
+				}
+				f->database->wal.tx = new_tx;
+				f->database->wal.capacity_tx = new_capacity;
 			}
-			new_tx[f->database->wal.n_tx] = frame;
-			f->database->wal.tx = new_tx;
+			f->database->wal.tx[f->database->wal.n_tx] = frame;
 			f->database->wal.n_tx = new_n_tx;
 		}
 
@@ -1859,6 +1870,7 @@ static void vfsForgeDeleteTransaction(struct vfsMainFile *f)
 	BytePutBe32(1, &frames[0]->header[4]);
 
 	f->database->wal.n_tx = 1;
+	f->database->wal.capacity_tx = 1;
 	f->database->wal.tx = frames;
 
 	/* Now restart the header, so that new transactions will notice the new
@@ -1902,6 +1914,7 @@ static void vfsFinalizeTransaction(struct vfsMainFile *f)
 	sqlite3_free(w->tx);
 	w->n_tx = 0;
 	w->tx = NULL;
+	w->capacity_tx = 0;
 }
 
 /* vfsRedirectShm will turn the shared memory held by the SQLite connection
@@ -2722,6 +2735,7 @@ int VfsPoll(sqlite3 *conn, struct vfsTransaction *transaction)
 	};
 	f->database->wal.n_tx = 0;
 	f->database->wal.tx = NULL;
+	f->database->wal.capacity_tx = 0;
 	f->state = POLLED;
 
 	return SQLITE_OK;
@@ -2767,13 +2781,23 @@ static int vfsWalAppend(struct vfsDatabase *d,
 	}
 
 	mtx_lock(&w->mtx);
-	frames = sqlite3_realloc64(
-	    w->frames, sizeof(*frames) * (w->n_frames + transaction->n_pages));
-	if (frames == NULL) {
-		mtx_unlock(&w->mtx);
-		goto oom;
+	unsigned needed = w->n_frames + transaction->n_pages;
+	if (needed > w->capacity_frames) {
+		unsigned new_capacity =
+		    w->capacity_frames == 0 ? 1 : w->capacity_frames;
+		while (new_capacity < needed) {
+			new_capacity *= 2;
+		}
+		frames = sqlite3_realloc64(
+		    w->frames, sizeof(*frames) * new_capacity);
+		if (frames == NULL) {
+			mtx_unlock(&w->mtx);
+			goto oom;
+		}
+		w->frames = frames;
+		w->capacity_frames = new_capacity;
 	}
-	w->frames = frames;
+	frames = w->frames;
 	mtx_unlock(&w->mtx);
 
 	for (i = 0; i < transaction->n_pages; i++) {
