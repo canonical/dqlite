@@ -298,6 +298,11 @@ struct vfsShm {
 	 *       shared locks taken.
 	 */
 	int lock[SQLITE_SHM_NLOCK];
+
+	/* Persistent shared mapping used to publish WAL-index updates. It is
+	 * resized only while publishing, with the WAL write lock held. */
+	void *wal_index_map;
+	size_t wal_index_map_size;
 };
 
 /* Initialize the shared memory mapping of a database file. */
@@ -361,6 +366,12 @@ static int vfsShmUnlock(struct vfsShm *s, int ofst, int n, bool exclusive)
 /* Release all resources used by a shared memory mapping. */
 static void vfsShmClose(struct vfsShm *s)
 {
+	if (s->wal_index_map != NULL) {
+		int rv = munmap(s->wal_index_map, s->wal_index_map_size);
+		if (rv != 0) {
+			tracef("unmapping shared memory failed: %d", errno);
+		}
+	}
 	int rv = close(s->fd);
 	if (rv != 0 && errno != EINTR) {
 		tracef("closing shared memory failed: %d", errno);
@@ -1924,18 +1935,16 @@ static int vfsRedirectShm(struct vfsMainFile *f)
 	for (int regionIndex = 0; regionIndex < f->mappedShmRegions.len;
 	     regionIndex += region_per_map) {
 		void *region = f->mappedShmRegions.ptr[regionIndex];
-		void *new_region =
-		    mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE,
-			 f->database->shm.fd,
-			 regionIndex * VFS__WAL_INDEX_REGION_SIZE);
+		void *new_region = mmap(
+		    region, map_size, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_FIXED, f->database->shm.fd,
+		    regionIndex * VFS__WAL_INDEX_REGION_SIZE);
 		if (new_region == MAP_FAILED) {
 			/* This should never happen. Also, this means that we
 			 * might leave the connection in a weird state. */
 			return SQLITE_NOMEM;
 		}
-		void *remapped = mremap(new_region, map_size, map_size,
-					MREMAP_MAYMOVE | MREMAP_FIXED, region);
-		dqlite_assert(remapped == region);
+		dqlite_assert(new_region == region);
 	}
 	return SQLITE_OK;
 }
@@ -1966,28 +1975,47 @@ static int vfsPublishShm(struct vfsMainFile *f)
 	const size_t map_size = vfsGetMapSize();
 	const int region_per_map = (int)(map_size / VFS__WAL_INDEX_REGION_SIZE);
 	PRE((f->mappedShmRegions.len % region_per_map) == 0);
+	struct vfsShm *s = &f->database->shm;
+
+	size_t map_len = (size_t)f->mappedShmRegions.len *
+			 VFS__WAL_INDEX_REGION_SIZE;
+	if (s->wal_index_map_size < map_len) {
+		/* Publishing is serialized by the WAL write lock, so resizing
+		 * the database-owned mapping needs no synchronization. */
+		void *map = mmap(NULL, map_len, PROT_READ | PROT_WRITE,
+				 MAP_SHARED, s->fd, 0);
+		if (map == MAP_FAILED) {
+			return SQLITE_NOMEM;
+		}
+		if (s->wal_index_map != NULL) {
+			munmap(s->wal_index_map, s->wal_index_map_size);
+		}
+		s->wal_index_map = map;
+		s->wal_index_map_size = map_len;
+	}
 
 	/* Copy the hash map array in all the secondary regions */
 	for (int i = region_per_map; i < f->mappedShmRegions.len;
 	     i += region_per_map) {
-		void *region = mmap(
-		    NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
-		    f->database->shm.fd, i * VFS__WAL_INDEX_REGION_SIZE);
-		dqlite_assert(region != MAP_FAILED);
-		memcpy(region, f->mappedShmRegions.ptr[i], map_size);
-		void *remapped = mremap(
-		    region, map_size, map_size,
-		    MREMAP_MAYMOVE | MREMAP_FIXED, f->mappedShmRegions.ptr[i]);
-		dqlite_assert(remapped == f->mappedShmRegions.ptr[i]);
+		void *private_region = f->mappedShmRegions.ptr[i];
+		void *shared_region = (uint8_t *)s->wal_index_map +
+				      i * VFS__WAL_INDEX_REGION_SIZE;
+		memcpy(shared_region, private_region, map_size);
+		void *mapped =
+		    mmap(private_region, map_size, PROT_READ | PROT_WRITE,
+			 MAP_SHARED | MAP_FIXED, s->fd,
+			 i * VFS__WAL_INDEX_REGION_SIZE);
+		if (mapped == MAP_FAILED) {
+			return SQLITE_NOMEM;
+		}
+		dqlite_assert(mapped == private_region);
 	}
 
 	const size_t ckptInfoSize = 40;
 	const size_t headerSize = VFS__WAL_INDEX_HEADER_SIZE * 2 + ckptInfoSize;
 
 	void *first_region_private = f->mappedShmRegions.ptr[0];
-	void *first_region_shared = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
-					 MAP_SHARED, f->database->shm.fd, 0);
-	dqlite_assert(first_region_shared != MAP_FAILED);
+	void *first_region_shared = s->wal_index_map;
 
 	/* Copy the hash map array for the first region */
 	memcpy(first_region_shared + headerSize,
@@ -2037,10 +2065,13 @@ static int vfsPublishShm(struct vfsMainFile *f)
 		*sharedBackfillAttempted = *privateBackfillAttempted;
 	}
 
-	void *remapped =
-	    mremap(first_region_shared, map_size, map_size,
-		   MREMAP_MAYMOVE | MREMAP_FIXED, f->mappedShmRegions.ptr[0]);
-	dqlite_assert(remapped == f->mappedShmRegions.ptr[0]);
+	void *mapped =
+	    mmap(first_region_private, map_size, PROT_READ | PROT_WRITE,
+		 MAP_SHARED | MAP_FIXED, s->fd, 0);
+	if (mapped == MAP_FAILED) {
+		return SQLITE_NOMEM;
+	}
+	dqlite_assert(mapped == first_region_private);
 
 	return SQLITE_OK;
 }
@@ -2055,20 +2086,17 @@ static int vfsRollbackShm(struct vfsMainFile *f) {
 	PRE((f->mappedShmRegions.len % region_per_map) == 0);
 
 	for (int i = 0; i < f->mappedShmRegions.len; i += region_per_map) {
+		void *region = f->mappedShmRegions.ptr[i];
 		void *new_region =
-		    mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
-			 f->database->shm.fd, i * VFS__WAL_INDEX_REGION_SIZE);
+		    mmap(region, map_size, PROT_READ | PROT_WRITE,
+			 MAP_SHARED | MAP_FIXED, f->database->shm.fd,
+			 i * VFS__WAL_INDEX_REGION_SIZE);
 		if (new_region == MAP_FAILED) {
 			/* This should never happen. Also, this means that we
 			 * might leave the connection in a weird state. */
 			return SQLITE_NOMEM;
 		}
-		/* Now the private map can be unmapped safely going back to the
-		 * shared one. */
-		void *remapped = mremap(new_region, map_size, map_size,
-					MREMAP_MAYMOVE | MREMAP_FIXED,
-					f->mappedShmRegions.ptr[i]);
-		dqlite_assert(remapped == f->mappedShmRegions.ptr[i]);
+		dqlite_assert(new_region == region);
 	}
 	return SQLITE_OK;
 }

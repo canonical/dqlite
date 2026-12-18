@@ -504,6 +504,76 @@ TEST(vfs_extra, applyExplicitTransaction, setUp, tearDown, 0, NULL)
 	return MUNIT_OK;
 }
 
+/* Publishing a transaction after the WAL index has grown to multiple regions
+ * resizes the database-owned shared mapping and publishes all regions. */
+TEST(vfs_extra, publishGrownShmMapping, setUp, tearDown, 0, NULL)
+{
+	sqlite3 *db1;
+	sqlite3 *db2;
+	sqlite3_stmt *stmt;
+	struct vfsTransaction tx;
+	struct sqlite3_file *file1;
+	struct sqlite3_file *file2;
+	volatile void *region1;
+	volatile void *region2;
+	int rv;
+
+	OPEN("1", db1);
+	OPEN("1", db2);
+
+	EXEC(db1, "CREATE TABLE test(n INT)");
+	POLL(db1, tx);
+	APPLY(db1, tx);
+	DONE(tx);
+
+	/* Open the WAL on db2 so it has a main file handle. */
+	PREPARE(db2, stmt, "SELECT * FROM test");
+	STEP(stmt, SQLITE_DONE);
+	FINALIZE(stmt);
+
+	rv = sqlite3_file_control(db1, NULL, SQLITE_FCNTL_FILE_POINTER, &file1);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	rv = sqlite3_file_control(db2, NULL, SQLITE_FCNTL_FILE_POINTER, &file2);
+	munit_assert_int(rv, ==, SQLITE_OK);
+
+	EXEC(db1, "BEGIN IMMEDIATE");
+
+	/* Map a second WAL-index region while the write lock is held, so it
+	 * is private to db1. */
+	rv = file1->pMethods->xShmMap(file1, 1, 32768, 1, &region1);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	uint32_t *value1 = (uint32_t *)region1;
+	*value1 = 0x12345678;
+
+	/* Map the same region on db2 as shared: the private write is not
+	 * visible yet. */
+	rv = file2->pMethods->xShmMap(file2, 1, 32768, 0, &region2);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	uint32_t *value2 = (uint32_t *)region2;
+	munit_assert_uint32(*value2, ==, 0);
+
+	EXEC(db1, "INSERT INTO test(n) VALUES(1)");
+	EXEC(db1, "COMMIT");
+	POLL(db1, tx);
+	APPLY(db1, tx);
+	DONE(tx);
+
+	/* Publishing resized the database-owned mapping and copied the second
+	 * region to the shared WAL index. */
+	munit_assert_uint32(*value2, ==, 0x12345678);
+
+	PREPARE(db2, stmt, "SELECT n FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 1);
+	STEP(stmt, SQLITE_DONE);
+	FINALIZE(stmt);
+
+	CLOSE(db1);
+	CLOSE(db2);
+
+	return MUNIT_OK;
+}
+
 /* Perform two consecutive full write transactions using sqlite3_step(),
  * VfsPoll() and VfsApply(), then run a read transaction and
  * check that it can see all committed changes. */
