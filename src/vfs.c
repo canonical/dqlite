@@ -753,12 +753,19 @@ static void vfsDatabaseClose(struct vfsDatabase *d)
 	mtx_destroy(&d->mtx);
 }
 
+struct vfsAlias {
+	struct vfsAlias *next;
+	struct vfsDatabase *database;
+	char filename[];
+};
+
 /* Custom dqlite VFS. Contains pointers to all databases that were created. */
 struct vfs
 {
 	const struct vfsConfig *config; /* Database configuration */
 	struct vfsDatabase **databases; /* Database objects */
 	unsigned n_databases;           /* Number of databases */
+	struct vfsAlias *aliases; /* Potential URI names resolved by open */
 	int error;                      /* Last error occurred. */
 	struct sqlite3_vfs *base_vfs;   /* Base VFS. */
 
@@ -845,6 +852,62 @@ static struct vfsDatabase *vfsDatabaseLookup(struct vfs *v,
 	return NULL;
 }
 
+static struct vfsAlias *vfsAliasLookup(struct vfs *v, const char *filename)
+{
+	for (struct vfsAlias *alias = v->aliases; alias != NULL;
+	     alias = alias->next) {
+		if (strcmp(alias->filename, filename) == 0) {
+			return alias;
+		}
+	}
+	return NULL;
+}
+
+static int vfsAliasAdd(struct vfs *v,
+		       const char *filename,
+		       struct vfsDatabase *database)
+{
+	size_t len = strlen(filename) + 1;
+	struct vfsAlias *alias = sqlite3_malloc64(sizeof *alias + len);
+	if (alias == NULL) {
+		return SQLITE_NOMEM;
+	}
+	alias->next = v->aliases;
+	alias->database = database;
+	memcpy(alias->filename, filename, len);
+	v->aliases = alias;
+	return SQLITE_OK;
+}
+
+static void vfsAliasesRemove(struct vfs *v, struct vfsDatabase *database)
+{
+	struct vfsAlias **cursor = &v->aliases;
+	while (*cursor != NULL) {
+		struct vfsAlias *alias = *cursor;
+		if (alias->database == database) {
+			*cursor = alias->next;
+			sqlite3_free(alias);
+		} else {
+			cursor = &alias->next;
+		}
+	}
+}
+
+bool VfsFilenameKnownToMatch(sqlite3_vfs *vfs,
+			     const char *filename,
+			     const char *name)
+{
+	struct vfs *v = vfs->pAppData;
+	struct vfsAlias *alias = vfsAliasLookup(v, filename);
+	if (alias != NULL) {
+		return strcmp(alias->database->name, name) == 0;
+	}
+	/* An unresolved URI may name a different database even when its
+	 * literal spelling matches the VFS name. */
+	return strncmp(filename, "file:", 5) != 0 &&
+	       strcmp(filename, name) == 0;
+}
+
 static int vfsDeleteDatabase(struct vfs *vfs, struct vfsDatabase *database)
 {
 	tracef("[%s] finalizing database delete", database->name);
@@ -856,6 +919,7 @@ static int vfsDeleteDatabase(struct vfs *vfs, struct vfsDatabase *database)
 		if (vfs->delete_hook != NULL) {
 			vfs->delete_hook(vfs->delete_hook_data, database->name);
 		}
+		vfsAliasesRemove(vfs, database);
 		vfsDatabaseClose(database);
 		sqlite3_free(database);
 
@@ -881,6 +945,7 @@ static void vfsDestroy(struct vfs *r)
 {
 	for (unsigned i = 0; i < r->n_databases; i++) {
 		struct vfsDatabase *database = r->databases[i];
+		vfsAliasesRemove(r, database);
 		vfsDatabaseClose(database);
 		sqlite3_free(database);
 	}
@@ -2997,12 +3062,38 @@ int VfsApply(sqlite3 *conn, const struct vfsTransaction *transaction)
 	return SQLITE_OK;
 }
 
+int VfsRememberFilename(sqlite3_vfs *vfs, const char *filename, sqlite3 *conn)
+{
+	if (strncmp(filename, "file:", 5) != 0) {
+		return SQLITE_OK;
+	}
+	struct vfs *v = vfs->pAppData;
+	sqlite3_file *file = NULL;
+	int rv =
+	    sqlite3_file_control(conn, NULL, SQLITE_FCNTL_FILE_POINTER, &file);
+	if (rv != SQLITE_OK || file == NULL ||
+	    file->pMethods != &vfsMainFileMethods) {
+		return rv != SQLITE_OK ? rv : SQLITE_CANTOPEN;
+	}
+	struct vfsDatabase *database = ((struct vfsMainFile *)file)->database;
+	struct vfsAlias *alias = vfsAliasLookup(v, filename);
+	if (alias != NULL) {
+		alias->database = database;
+		return SQLITE_OK;
+	}
+	return vfsAliasAdd(v, filename, database);
+}
+
 int VfsApplyFollower(sqlite3_vfs *vfs,
 		     const char *filename,
 		     const struct vfsTransaction *transaction)
 {
 	struct vfs *v = vfs->pAppData;
-	struct vfsDatabase *database = vfsDatabaseLookup(v, filename);
+	bool uri = strncmp(filename, "file:", 5) == 0;
+	struct vfsAlias *alias = uri ? vfsAliasLookup(v, filename) : NULL;
+	struct vfsDatabase *database =
+	    uri ? (alias != NULL ? alias->database : NULL)
+		: vfsDatabaseLookup(v, filename);
 	sqlite3 *conn = NULL;
 	int rv;
 
@@ -3014,8 +3105,22 @@ int VfsApplyFollower(sqlite3_vfs *vfs,
 			sqlite3_close(conn);
 			return rv;
 		}
-		database = vfsDatabaseLookup(v, filename);
-		dqlite_assert(database != NULL);
+		sqlite3_file *file = NULL;
+		rv = sqlite3_file_control(conn, NULL, SQLITE_FCNTL_FILE_POINTER,
+					  &file);
+		if (rv != SQLITE_OK || file == NULL ||
+		    file->pMethods != &vfsMainFileMethods) {
+			sqlite3_close(conn);
+			return rv != SQLITE_OK ? rv : SQLITE_CANTOPEN;
+		}
+		database = ((struct vfsMainFile *)file)->database;
+		if (uri) {
+			rv = VfsRememberFilename(vfs, filename, conn);
+			if (rv != SQLITE_OK) {
+				sqlite3_close(conn);
+				return rv;
+			}
+		}
 	}
 
 	bool checkpoint;
@@ -3035,6 +3140,17 @@ int VfsApplyFollower(sqlite3_vfs *vfs,
 	}
 
 	if (checkpoint && conn == NULL) {
+		/* Avoid parsing the schema while a reader already prevents a
+		 * checkpoint. VfsCheckpoint will lock again after the open. */
+		rv = vfsShmLock(&database->shm, 0, SQLITE_SHM_NLOCK, true);
+		if (rv == SQLITE_BUSY) {
+			tracef("checkpoint: busy reader or writer");
+			return SQLITE_OK;
+		}
+		dqlite_assert(rv == SQLITE_OK);
+		rv = vfsShmUnlock(&database->shm, 0, SQLITE_SHM_NLOCK, true);
+		dqlite_assert(rv == SQLITE_OK);
+
 		int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
 			    SQLITE_OPEN_EXRESCODE;
 		rv = sqlite3_open_v2(filename, &conn, flags, vfs->zName);
