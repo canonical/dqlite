@@ -483,15 +483,15 @@ static void vfsWalClose(struct vfsWal *w)
 /* Database-specific content */
 struct vfsDatabase
 {
-	char *name;         /* Database name. Read only. */
-	struct vfsShm shm;  /* Shared memory. */
-	struct vfsWal wal;  /* Associated WAL. */
+	char *name;        /* Database name. Read only. */
+	struct vfsShm shm; /* Shared memory. */
+	struct vfsWal wal; /* Associated WAL. */
 	int open_count; /* Number of (sqlite3) file descriptor opened for this
 			database. */
 
 	mtx_t mtx;
-	void **pages;           /* All database. */
-	unsigned n_pages;       /* Number of pages. */
+	void **pages;            /* All database. */
+	unsigned n_pages;        /* Number of pages. */
 	unsigned capacity_pages; /* Allocated slots in pages. */
 };
 
