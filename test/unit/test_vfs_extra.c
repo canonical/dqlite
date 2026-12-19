@@ -208,6 +208,20 @@ static int countOpen(sqlite3_vfs *vfs,
 	return countedOpen(vfs, filename, file, flags, out_flags);
 }
 
+static int failMainOpen(sqlite3_vfs *vfs,
+			const char *filename,
+			sqlite3_file *file,
+			int flags,
+			int *out_flags)
+{
+	if (flags & SQLITE_OPEN_MAIN_DB) {
+		mainOpens++;
+		file->pMethods = NULL;
+		return SQLITE_CANTOPEN;
+	}
+	return countedOpen(vfs, filename, file, flags, out_flags);
+}
+
 static void countFollowerOpens(struct fixture *f)
 {
 	mainOpens = 0;
@@ -1092,6 +1106,31 @@ TEST(vfs_extra, uriOpenDeleteRegistry, setUpUri, tearDownUri, 0, NULL)
 	return MUNIT_OK;
 }
 
+TEST(vfs_extra, uriAliasAllocationFailure, setUpUri, tearDownUri, 0, NULL)
+{
+	struct fixture *f = data;
+	const char *uri = "file:test%2edb?mode=rwc";
+	sqlite3 *conn;
+	int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+	int rv = sqlite3_open_v2(uri, &conn, flags, "2");
+	munit_assert_int(rv, ==, SQLITE_OK);
+
+	test_heap_fault_config(0, -1);
+	test_heap_fault_enable();
+	rv = VfsRememberFilename(&f->vfs[1], uri, conn);
+	test_heap_fault_config(-1, 0);
+	munit_assert_int(rv, ==, SQLITE_NOMEM);
+	munit_assert_false(VfsFilenameKnownToMatch(&f->vfs[1], uri, VFS_PATH));
+
+	munit_assert_int(VfsRememberFilename(&f->vfs[1], uri, conn), ==,
+			 SQLITE_OK);
+	munit_assert_int(VfsRememberFilename(&f->vfs[1], uri, conn), ==,
+			 SQLITE_OK);
+	munit_assert_true(VfsFilenameKnownToMatch(&f->vfs[1], uri, VFS_PATH));
+	CLOSE(conn);
+	return MUNIT_OK;
+}
+
 TEST(vfs_extra, followerApplyUriDisabled, setUpNoUri, tearDownUri, 0, NULL)
 {
 	struct fixture *f = data;
@@ -1276,6 +1315,66 @@ TEST(vfs_extra, followerApplyBusy, setUp, tearDown, 0, NULL)
 	APPLY_FOLLOWER(&f->vfs[1], tx);
 	DONE(tx);
 	CLOSE(writer);
+	CLOSE(leader);
+	return MUNIT_OK;
+}
+
+TEST(vfs_extra, followerCheckpointOpenFailure, setUp, tearDown, 0, NULL)
+{
+	struct fixture *f = data;
+	sqlite3 *leader;
+	sqlite3 *reader;
+	sqlite3_stmt *stmt;
+	struct vfsTransaction tx;
+
+	OPEN("1", leader);
+	EXEC(leader, "CREATE TABLE test(n INT)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	DONE(tx);
+	f->conf[1].checkpoint_threshold = 1;
+
+	EXEC(leader, "INSERT INTO test VALUES(42)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	mainOpens = 0;
+	countedOpen = f->vfs[1].xOpen;
+	f->vfs[1].xOpen = failMainOpen;
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	munit_assert_uint(mainOpens, ==, 1);
+	f->vfs[1].xOpen = countedOpen;
+	DONE(tx);
+
+	OPEN("2", reader);
+	PREPARE(reader, stmt, "SELECT n FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 42);
+	FINALIZE(stmt);
+	CLOSE(reader);
+
+	EXEC(leader, "INSERT INTO test VALUES(43)");
+	POLL(leader, tx);
+	APPLY(leader, tx);
+	countFollowerOpens(f);
+	APPLY_FOLLOWER(&f->vfs[1], tx);
+	munit_assert_uint(mainOpens, ==, 1);
+	DONE(tx);
+	OPEN("2", reader);
+	sqlite3_file *wal;
+	int rv = sqlite3_file_control(reader, NULL,
+				      SQLITE_FCNTL_JOURNAL_POINTER, &wal);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	munit_assert_not_null(wal);
+	sqlite3_int64 wal_size;
+	rv = wal->pMethods->xFileSize(wal, &wal_size);
+	munit_assert_int(rv, ==, SQLITE_OK);
+	munit_assert_int64(wal_size, ==, 0);
+	PREPARE(reader, stmt, "SELECT sum(n) FROM test");
+	STEP(stmt, SQLITE_ROW);
+	munit_assert_int(sqlite3_column_int(stmt, 0), ==, 85);
+	FINALIZE(stmt);
+	CLOSE(reader);
 	CLOSE(leader);
 	return MUNIT_OK;
 }
