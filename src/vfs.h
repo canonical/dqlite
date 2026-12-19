@@ -2,6 +2,7 @@
 #define VFS_H_
 
 #include <sqlite3.h>
+#include <stdbool.h>
 #include <stddef.h> /* for size_t */
 #include <stdint.h> /* for uint{32,64}_t */
 
@@ -20,6 +21,14 @@ int VfsInit(struct sqlite3_vfs *vfs, const struct vfsConfig *config);
  *  - the data provided in this method;
  *  - the main file name of the deleted database. */
 void VfsDeleteHook(struct sqlite3_vfs *vfs, void (*hook)(void *, const char*), void *data);
+
+/* Test whether a filename is known to resolve to the named VFS database. */
+bool VfsFilenameKnownToMatch(sqlite3_vfs *vfs,
+			     const char *filename,
+			     const char *name);
+
+/* Remember how SQLite resolved a URI filename for an open connection. */
+int VfsRememberFilename(sqlite3_vfs *vfs, const char *filename, sqlite3 *conn);
 
 /* Release all memory associated with the given dqlite in-memory VFS
  * implementation.
@@ -41,6 +50,12 @@ int VfsPoll(sqlite3 *conn, struct vfsTransaction *transaction);
 /* Append the given transaction to the WAL. It might attempt a checkpoint if the
  * number of frames in the WAL exceedes the threshold */
 int VfsApply(sqlite3 *conn, const struct vfsTransaction *transaction);
+
+/* Apply a transaction not originating from a local connection. Like
+ * VfsApply and database close, this must run on the libuv loop thread. */
+int VfsApplyFollower(sqlite3_vfs *vfs,
+		     const char *filename,
+		     const struct vfsTransaction *transaction);
 
 /* Cancel a pending transaction. */
 int VfsAbort(sqlite3 *conn);

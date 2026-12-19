@@ -126,6 +126,16 @@ libdqlite_la_SOURCES += $(libraft_la_SOURCES)
 
 check_PROGRAMS = unit-test integration-test
 
+EXTRA_PROGRAMS = follower-apply-benchmark
+follower_apply_benchmark_SOURCES = \
+  test/benchmark/follower_apply.c \
+  src/vfs.c \
+  src/format.c \
+  src/lib/assert.c \
+  src/tracing.c
+follower_apply_benchmark_CFLAGS = $(AM_CFLAGS)
+follower_apply_benchmark_LDFLAGS = $(AM_LDFLAGS)
+
 check_LTLIBRARIES = libtest.la
 
 libtest_la_CFLAGS = $(AM_CFLAGS) -DMUNIT_TEST_NAME_LEN=60 -Wno-unknown-warning-option -Wno-unused-result -Wno-conversion -Wno-uninitialized -Wno-maybe-uninitialized -Wno-strict-prototypes -Wno-old-style-definition
@@ -336,6 +346,7 @@ libsqlite3_la_SOURCES = sqlite3.c
 libsqlite3_la_CFLAGS = -g3
 
 unit_test_LDADD += libsqlite3.la
+follower_apply_benchmark_LDADD = libsqlite3.la
 libdqlite_la_LIBADD = libsqlite3.la
 else
 AM_LDFLAGS += $(SQLITE_LIBS)

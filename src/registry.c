@@ -9,17 +9,17 @@
 static void registryDeleteHook(void *data, const char *filename)
 {
 	struct registry *r = data;
-	queue *head;
-	QUEUE_FOREACH(head, &r->dbs)
-	{
+	queue *head = queue_head(&r->dbs);
+	while (head != &r->dbs) {
+		queue *next = queue_next(head);
 		struct db *db = QUEUE_DATA(head, struct db, queue);
-		if (strcmp(db->filename, filename) == 0) {
+		if (VfsFilenameKnownToMatch(db->vfs, db->filename, filename)) {
 			queue_remove(head);
 			db__close(db);
 			sqlite3_free(db);
 			r->size--;
-			return;
 		}
+		head = next;
 	}
 }
 

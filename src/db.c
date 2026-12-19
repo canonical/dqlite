@@ -7,6 +7,7 @@
 #include "db.h"
 #include "lib/assert.h"
 #include "tracing.h"
+#include "vfs.h"
 
 /* Limit taken from sqlite unix vfs. */
 #define MAX_PATHNAME 512
@@ -63,6 +64,12 @@ int db__open(struct db *db, sqlite3 **out)
 	int rv = sqlite3_open_v2(db->filename, &conn, flags, db->config->vfs.name);
 	if (rv != SQLITE_OK) {
 		tracef("open_v2 failed %d (%d)", rv, sqlite3_system_errno(conn));
+		sqlite3_close(conn);
+		return rv;
+	}
+	rv = VfsRememberFilename(db->vfs, db->filename, conn);
+	if (rv != SQLITE_OK) {
+		tracef("remember filename failed %d", rv);
 		sqlite3_close(conn);
 		return rv;
 	}
