@@ -1275,3 +1275,74 @@ TEST(replication, receiveSameWithPendingSend, setUp, tearDown, 0, NULL)
     CLUSTER_STEP_UNTIL_APPLIED(2, 3, 1000);
     return MUNIT_OK;
 }
+
+/* Add to the I'th server a barrier entry of the given size. */
+static void addBarrier(struct fixture *f, unsigned i, raft_term term, size_t len)
+{
+    struct raft_entry entry = {0};
+    entry.type = RAFT_BARRIER;
+    entry.term = term;
+    entry.buf.len = len;
+    entry.buf.base = raft_calloc(1, len);
+    munit_assert_ptr_not_null(entry.buf.base);
+    CLUSTER_ADD_ENTRY(i, &entry);
+}
+
+static bool server0Matched(struct raft_fixture *f, void *data)
+{
+    (void)data;
+    return progressMatchIndex(raft_fixture_get(f, 1), 0) > 0;
+}
+
+/* A server that has an uncommitted entry from an old term gets a batch from the
+ * new leader that ends before that entry, because of the size limit of a single
+ * message. The server already has all the entries of the batch. It must neither
+ * commit nor acknowledge the old entry. */
+TEST(replication, recvLimitedBatchBeforeOldEntry, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    struct raft_entry entry;
+    unsigned i;
+    CLUSTER_GROW;
+    CLUSTER_BOOTSTRAP;
+
+    /* All servers have entry 2, which doesn't fit in the same message as
+     * entry 1. Only server 0 has the old entry 3. */
+    for (i = 0; i < 3; i++) {
+        addBarrier(f, i, 1, 32 * 1024 * 1024);
+    }
+    entry.type = RAFT_COMMAND;
+    entry.term = 1;
+    FsmEncodeSetX(1, &entry.buf);
+    CLUSTER_ADD_ENTRY(0, &entry);
+
+    /* Server 1 is elected while server 0 is disconnected, and commits its own
+     * entry 3. */
+    CLUSTER_START;
+    CLUSTER_DISCONNECT(0, 1);
+    CLUSTER_DISCONNECT(1, 0);
+    CLUSTER_DISCONNECT(0, 2);
+    CLUSTER_DISCONNECT(2, 0);
+    raft_set_election_timeout(CLUSTER_RAFT(0), 10000);
+    CLUSTER_START_ELECT(1);
+    CLUSTER_STEP_UNTIL_STATE_IS(1, RAFT_LEADER, 3000);
+    CLUSTER_STEP_UNTIL_APPLIED(1, 3, 2000);
+
+    /* Server 0 is back. The first message that it accepts has entry 1 only. */
+    CLUSTER_RECONNECT(1, 0);
+    CLUSTER_RECONNECT(0, 1);
+    CLUSTER_RECONNECT(0, 2);
+    CLUSTER_RECONNECT(2, 0);
+    CLUSTER_STEP_UNTIL(server0Matched, NULL, 2000);
+    munit_assert_ullong(progressMatchIndex(CLUSTER_RAFT(1), 0), ==, 1);
+    munit_assert_ullong(CLUSTER_RAFT(0)->commit_index, ==, 1);
+
+    /* Server 0 replaces the old entry and catches up. */
+    CLUSTER_STEP_UNTIL_APPLIED(0, 3, 5000);
+    ASSERT_FOLLOWER(0);
+    munit_assert_int(FsmGetX(CLUSTER_FSM(0)), ==, 0);
+    CLUSTER_MAKE_PROGRESS;
+    CLUSTER_STEP_UNTIL_APPLIED(0, CLUSTER_LAST_APPLIED(1), 2000);
+
+    return MUNIT_OK;
+}

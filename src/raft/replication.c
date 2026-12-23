@@ -1241,14 +1241,19 @@ int replicationAppend(struct raft *r,
 	 *   AppendEntries RPC: Receiver implementation: If leaderCommit >
 	 *   commitIndex, set commitIndex = min(leaderCommit, index of last new
 	 *   entry).
+	 *
+	 * The request might end before our log does. Entries past its end have
+	 * not been checked against the leader's log and might be leftovers from
+	 * previous terms, so don't commit them.
 	 */
 	if (n == 0) {
+		raft_index last_index =
+		    min(r->last_stored, args->prev_log_index + args->n_entries);
 		PRE(r->last_applied <= r->commit_index);
 		if ((args->leader_commit > r->commit_index) &&
-		    r->last_stored >= r->commit_index &&
+		    last_index >= r->commit_index &&
 		    !replicationInstallSnapshotBusy(r)) {
-			r->commit_index =
-			    min(args->leader_commit, r->last_stored);
+			r->commit_index = min(args->leader_commit, last_index);
 		}
 		if (r->last_applied < r->commit_index) {
 			rv = replicationApply(r);

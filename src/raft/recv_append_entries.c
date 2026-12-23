@@ -130,8 +130,13 @@ int recvAppendEntries(struct raft *r,
 		return 0;
 	}
 
-	/* Echo back to the leader the point that we reached. */
+	/* Echo back to the leader the point that we reached. If the request was
+	 * accepted, only the entries up to its end are known to match. */
 	result->last_log_index = r->last_stored;
+	if (result->rejected == 0) {
+		result->last_log_index =
+		    min(r->last_stored, args->prev_log_index + args->n_entries);
+	}
 
 reply:
 	result->term = r->current_term;
