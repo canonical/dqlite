@@ -323,11 +323,14 @@ int raft_assign(struct raft *r,
 	    progressMatchIndex(r, server_index) == last_index) {
 		int old_role = r->configuration.servers[server_index].role;
 		r->configuration.servers[server_index].role = role;
+		/* No-op unless the new role is spare. */
+		replicationNotifyDemoted(r, id);
 
 		rv = clientChangeConfiguration(r, req, &r->configuration);
 		if (rv != 0) {
 			tracef("clientChangeConfiguration failed %d", rv);
 			r->configuration.servers[server_index].role = old_role;
+			replicationForgetDemoted(r, server_index);
 			return rv;
 		}
 

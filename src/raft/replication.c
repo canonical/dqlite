@@ -362,6 +362,38 @@ send_snapshot:
 	}
 }
 
+/* Whether the leader should be sending entries to the i'th server. */
+static bool shouldReplicateTo(struct raft *r, unsigned i)
+{
+	const struct raft_server *server = &r->configuration.servers[i];
+
+	/* Spare servers are skipped, unless they're being promoted or still
+	 * have to learn that they've been demoted. */
+	return server->role != RAFT_SPARE ||
+	       server->id == r->leader_state.promotee_id ||
+	       r->leader_state.progress[i].demoted;
+}
+
+void replicationNotifyDemoted(struct raft *r, raft_id id)
+{
+	unsigned i;
+
+	dqlite_assert(r->state == RAFT_LEADER);
+
+	i = configurationIndexOf(&r->configuration, id);
+	if (i < r->configuration.n &&
+	    r->configuration.servers[i].role == RAFT_SPARE) {
+		r->leader_state.progress[i].demoted = true;
+	}
+}
+
+void replicationForgetDemoted(struct raft *r, unsigned i)
+{
+	dqlite_assert(r->state == RAFT_LEADER);
+
+	r->leader_state.progress[i].demoted = false;
+}
+
 /* Possibly trigger I/O requests for newly appended log entries or heartbeats.
  *
  * This function loops through all followers and triggers replication on them.
@@ -380,9 +412,7 @@ static int triggerAll(struct raft *r)
 		if (server->id == r->id) {
 			continue;
 		}
-		/* Skip spare servers, unless they're being promoted. */
-		if (server->role == RAFT_SPARE &&
-		    server->id != r->leader_state.promotee_id) {
+		if (!shouldReplicateTo(r, i)) {
 			continue;
 		}
 		rv = replicationProgress(r, i);
@@ -775,6 +805,13 @@ int replicationUpdate(struct raft *r,
 		last_index = logLastIndex(r->log);
 	}
 
+	/* A demoted server that has the latest configuration knows that it's a
+	 * spare now, so we can stop replicating to it. */
+	if (last_index >= r->configuration_committed_index &&
+	    last_index >= r->configuration_uncommitted_index) {
+		replicationForgetDemoted(r, i);
+	}
+
 	/* If the RPC succeeded, update our counters for this server.
 	 *
 	 * From Figure 3.1:
@@ -847,7 +884,8 @@ int replicationUpdate(struct raft *r,
 		}
 		/* If this follower is in pipeline mode, send it more entries.
 		 */
-		if (progressState(r, i) == PROGRESS__PIPELINE) {
+		if (progressState(r, i) == PROGRESS__PIPELINE &&
+		    shouldReplicateTo(r, i)) {
 			replicationProgress(r, i);
 		}
 	}

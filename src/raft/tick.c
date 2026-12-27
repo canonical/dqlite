@@ -109,6 +109,12 @@ static bool checkContactQuorum(struct raft *r)
 		    server->id == r->id) {
 			contacts++;
 		}
+		if (!recent_recv) {
+			/* Give up on a demoted server that doesn't answer. If
+			 * it comes back, its pre-vote requests will make us try
+			 * again. */
+			replicationForgetDemoted(r, i);
+		}
 	}
 	r->leader_state.voter_contacts = contacts;
 

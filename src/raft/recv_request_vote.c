@@ -2,7 +2,9 @@
 
 #include "../lib/assert.h"
 #include "../tracing.h"
+#include "configuration.h"
 #include "election.h"
+#include "progress.h"
 #include "recv.h"
 #include "replication.h"
 
@@ -37,6 +39,22 @@ int recvRequestVote(struct raft *r,
 	result->vote_granted = false;
 	result->pre_vote = args->pre_vote;
 	result->version = RAFT_REQUEST_VOTE_RESULT_VERSION;
+
+	/* A pre-vote request from a spare means that it still thinks it's a
+	 * voter, e.g. because it was unreachable while being demoted. A term
+	 * higher than ours would make it reject our entries and depose us, so
+	 * only act if that's not the case. */
+	if (r->state == RAFT_LEADER && args->pre_vote &&
+	    args->term <= r->current_term + 1) {
+		unsigned i = configurationIndexOf(&r->configuration, id);
+		if (i < r->configuration.n &&
+		    r->configuration.servers[i].role == RAFT_SPARE) {
+			/* We just heard from it, so don't give up on it at the
+			 * next contact quorum check. */
+			progressMarkRecentRecv(r, i);
+			replicationNotifyDemoted(r, id);
+		}
+	}
 
 	/* Reject the request if we have a leader.
 	 *
