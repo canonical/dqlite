@@ -448,6 +448,69 @@ TEST_CASE(leader, other_node, NULL)
 	return MUNIT_OK;
 }
 
+/* True once the second server has learned that it is a spare. */
+static bool secondServerIsSpare(struct raft_fixture *cluster, void *arg)
+{
+	const struct raft *raft = raft_fixture_get(cluster, 1);
+	(void)arg;
+	return raft->configuration.servers[1].role == RAFT_SPARE;
+}
+
+/* A server that has just been demoted to spare reports the leader it was
+ * following until its election timer expires. */
+TEST_CASE(leader, demoted_to_spare, NULL)
+{
+	struct leader_fixture *f = data;
+	struct raft_change change;
+	int rv;
+	(void)params;
+	CLUSTER_ELECT(0);
+	rv = raft_assign(CLUSTER_RAFT(0), &change, 2, RAFT_SPARE, NULL);
+	munit_assert_int(rv, ==, 0);
+	munit_assert_true(raft_fixture_step_until(
+	    &f->cluster, secondServerIsSpare, NULL, 1000));
+	SELECT(1);
+
+	ENCODE(&f->request, leader);
+	HANDLE(LEADER);
+	ASSERT_CALLBACK(0, SERVER);
+	DECODE(&f->response, server);
+	munit_assert_string_equal(f->response.address, "1");
+
+	/* The leader has stopped sending anything to the spare, so what it
+	 * knows goes stale. */
+	raft_fixture_step_until_elapsed(&f->cluster, 3000);
+	f->handle->cursor = (struct cursor){ 0 };
+	ENCODE(&f->request, leader);
+	HANDLE(LEADER);
+	ASSERT_CALLBACK(0, SERVER);
+	DECODE(&f->response, server);
+	munit_assert_string_equal(f->response.address, "");
+	return MUNIT_OK;
+}
+
+/* A stand-by doesn't report a leader, even while it's hearing from it. */
+TEST_CASE(leader, stand_by, NULL)
+{
+	struct leader_fixture *f = data;
+	struct raft_change change;
+	int rv;
+	(void)params;
+	CLUSTER_ELECT(0);
+	rv = raft_assign(CLUSTER_RAFT(0), &change, 2, RAFT_STANDBY, NULL);
+	munit_assert_int(rv, ==, 0);
+	raft_fixture_step_until_elapsed(&f->cluster, 500);
+	munit_assert_int(CLUSTER_RAFT(1)->configuration.servers[1].role, ==,
+			 RAFT_STANDBY);
+	SELECT(1);
+	ENCODE(&f->request, leader);
+	HANDLE(LEADER);
+	ASSERT_CALLBACK(0, SERVER);
+	DECODE(&f->response, server);
+	munit_assert_string_equal(f->response.address, "");
+	return MUNIT_OK;
+}
+
 /******************************************************************************
  *
  * open

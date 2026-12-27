@@ -10,6 +10,7 @@
 #include "protocol.h"
 #include "query.h"
 #include "raft.h"
+#include "raft/election.h"
 #include "request.h"
 #include "response.h"
 #include "tracing.h"
@@ -277,6 +278,14 @@ static int handle_leader_legacy(struct gateway *g, struct handle *req)
 	return 0;
 }
 
+/* The leader stops sending to a demoted spare as soon as the spare knows about
+ * its demotion, so what it knows about the leader soon goes stale. */
+static bool recentlyDemoted(struct gateway *g, const struct raft_server *server)
+{
+	return server->role == RAFT_SPARE && g->raft->state == RAFT_FOLLOWER &&
+	       !electionTimerExpired(g->raft);
+}
+
 static int handle_leader(struct gateway *g, struct handle *req)
 {
 	tracef("handle leader");
@@ -289,10 +298,12 @@ static int handle_leader(struct gateway *g, struct handle *req)
 	}
 	START_V0(leader, server);
 
-	/* Only voters might now who the leader is. */
+	/* Only voters might now who the leader is. A server that was just
+	 * demoted to spare also does, until its election timer expires. */
 	for (i = 0; i < g->raft->configuration.n; i++) {
 		struct raft_server *server = &g->raft->configuration.servers[i];
-		if (server->id == g->raft->id && server->role == RAFT_VOTER) {
+		if (server->id == g->raft->id && (server->role == RAFT_VOTER ||
+						  recentlyDemoted(g, server))) {
 			tracef("handle leader - dispatch to %" PRIu64, server->id);
 			raft_leader(g->raft, &id, &address);
 			break;
