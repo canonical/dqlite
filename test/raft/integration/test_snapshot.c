@@ -1,4 +1,5 @@
 #include "../../../src/raft/log.h"
+#include "../../../src/raft/progress.h"
 #include "../lib/cluster.h"
 #include "../../lib/runner.h"
 
@@ -833,6 +834,70 @@ TEST(snapshot, unavailableDiscardsSnapshot, setUp, tearDown, 0, NULL)
     raft_fixture_make_unavailable(&f->cluster, 2);
     CLUSTER_STEP_UNTIL_ELAPSED(500);
     munit_assert_uint64(raft_last_applied(CLUSTER_RAFT(2)), ==, 1);
+    return MUNIT_OK;
+}
+
+/* Wrap a server's snapshot_put so that the underlying fixture I/O runs
+ * normally but the completion callback is invoked with an I/O error, as if
+ * the disk filled up while writing the snapshot. */
+static int (*origSnapshotPut)(struct raft_io *,
+                              unsigned,
+                              struct raft_io_snapshot_put *,
+                              const struct raft_snapshot *,
+                              raft_io_snapshot_put_cb);
+static raft_io_snapshot_put_cb realSnapshotPutCb;
+
+static void snapshotPutFailCb(struct raft_io_snapshot_put *req, int status)
+{
+    (void)status;
+    realSnapshotPutCb(req, RAFT_NOSPACE);
+}
+
+static int ioMethodSnapshotPutAsyncFail(struct raft_io *io,
+                                        unsigned trailing,
+                                        struct raft_io_snapshot_put *req,
+                                        const struct raft_snapshot *snapshot,
+                                        raft_io_snapshot_put_cb cb)
+{
+    realSnapshotPutCb = cb;
+    return origSnapshotPut(io, trailing, req, snapshot, snapshotPutFailCb);
+}
+
+/* Persisting an installed snapshot fails asynchronously. The follower has
+ * already discarded its log, so it must not keep running (and in particular
+ * must not acknowledge a retry of the same snapshot as already installed);
+ * it converts to UNAVAILABLE instead. */
+TEST(snapshot, installSnapshotPutFailsAsync, setUp, tearDown, 0, NULL)
+{
+    struct fixture *f = data;
+    struct raft *r = CLUSTER_RAFT(2);
+    (void)params;
+
+    /* Set very low threshold and trailing entries number */
+    SET_SNAPSHOT_THRESHOLD(3);
+    SET_SNAPSHOT_TRAILING(1);
+
+    CLUSTER_SATURATE_BOTHWAYS(0, 2);
+    CLUSTER_MAKE_PROGRESS;
+    CLUSTER_MAKE_PROGRESS;
+    CLUSTER_MAKE_PROGRESS;
+
+    origSnapshotPut = r->io->snapshot_put;
+    r->io->snapshot_put = ioMethodSnapshotPutAsyncFail;
+
+    CLUSTER_DESATURATE_BOTHWAYS(0, 2);
+    CLUSTER_STEP_UNTIL_STATE_IS(2, RAFT_UNAVAILABLE, 2000);
+    munit_assert_int(CLUSTER_N_RECV(2, RAFT_IO_INSTALL_SNAPSHOT), ==, 1);
+    munit_assert_uint64(raft_last_applied(r), ==, 1);
+
+    /* No further snapshot gets acknowledged by the failed node. */
+    CLUSTER_STEP_UNTIL_ELAPSED(2000);
+    munit_assert_int(CLUSTER_STATE(2), ==, RAFT_UNAVAILABLE);
+    munit_assert_uint64(raft_last_applied(r), ==, 1);
+    munit_assert_uint64(CLUSTER_RAFT(0)->leader_state.progress[2].match_index,
+                        <, CLUSTER_RAFT(0)->log->snapshot.last_index);
+
+    r->io->snapshot_put = origSnapshotPut;
     return MUNIT_OK;
 }
 

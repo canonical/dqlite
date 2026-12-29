@@ -1419,7 +1419,7 @@ static void installSnapshotCb(struct raft_io_snapshot_put *req, int status)
 	if (status != 0) {
 		tracef("save snapshot %" PRIu64 ": %s", snapshot->index,
 		       raft_strerror(status));
-		goto discard;
+		goto fail;
 	}
 
 	/* From Figure 5.3:
@@ -1431,13 +1431,31 @@ static void installSnapshotCb(struct raft_io_snapshot_put *req, int status)
 	rv = snapshotRestore(r, snapshot);
 	if (rv != 0) {
 		tracef("restore snapshot %" PRIu64 ": %s", snapshot->index,
-		       raft_strerror(status));
-		goto discard;
+		       raft_strerror(rv));
+		goto fail;
 	}
 
 	tracef("restored snapshot with last index %" PRIu64, snapshot->index);
 
 	goto respond;
+
+fail:
+	/* replicationInstallSnapshot() has already discarded our whole
+	 * in-memory log (logRestore) and reset last_stored, and the I/O
+	 * backend has already been re-positioned at snapshot->index + 1 (e.g.
+	 * UvSnapshotPut's blocking barrier finalizes the open segments and
+	 * sets append_next_index). The previous log can't be restored and the
+	 * FSM was never reset from the snapshot, so our in-memory state no
+	 * longer matches either the old or the new durable state. Continuing
+	 * would let a retried InstallSnapshot be acknowledged as a no-op (the
+	 * log snapshot index already matches) and would let subsequent
+	 * AppendEntries be appended/applied on top of a snapshot that was
+	 * never installed. Treat this like any other unrecoverable I/O error
+	 * on the receive path and stop: on restart the node reloads a
+	 * consistent state from disk and the leader will send the snapshot
+	 * again. */
+	convertToUnavailable(r);
+	should_respond = false;
 
 discard:
 	/* In case of error we must also free the snapshot data buffer and free
