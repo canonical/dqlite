@@ -147,6 +147,13 @@ int electionStart(struct raft *r)
 		}
 		tracef("beginning of term %" PRIu64, term);
 
+		/* set_term() has durably stored the new term and reset the
+		 * vote: update our cache right away, so that it stays in sync
+		 * with the persistent state even if set_vote() below fails
+		 * (same as recvBumpCurrentTerm()). */
+		r->current_term = term;
+		r->voted_for = 0;
+
 		/* Vote for self */
 		rv = r->io->set_vote(r->io, r->id);
 		if (rv != 0) {
@@ -155,7 +162,6 @@ int electionStart(struct raft *r)
 		}
 
 		/* Update our cache too. */
-		r->current_term = term;
 		r->voted_for = r->id;
 	}
 

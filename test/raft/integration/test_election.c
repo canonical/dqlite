@@ -537,6 +537,11 @@ TEST(election, ioErrorConvertVote, setUp, tearDown, 0, NULL)
     raft_fixture_vote_fault(&f->cluster, 0, 0);
     CLUSTER_STEP_UNTIL_STATE_IS(0, RAFT_UNAVAILABLE, 2000);
 
+    /* set_term() succeeded before set_vote() failed: the in-memory term and
+     * vote must match what has been persisted (new term, no vote). */
+    ASSERT_TERM(0, 2);
+    munit_assert_int(CLUSTER_RAFT(0)->voted_for, ==, 0);
+
     return MUNIT_OK;
 }
 

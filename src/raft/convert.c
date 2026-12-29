@@ -196,13 +196,17 @@ int convertToCandidate(struct raft *r, bool disrupt_leader)
 			convertSetState(r, RAFT_FOLLOWER);
 			return rv;
 		}
+		/* set_term() has durably stored the new term and reset the
+		 * vote: keep the in-memory cache in sync with it even if
+		 * set_vote() below fails. */
+		r->current_term = term;
+		r->voted_for = 0;
 		rv = r->io->set_vote(r->io, r->id);
 		if (rv != 0) {
 			tracef("set_vote self failed %d", rv);
 			convertSetState(r, RAFT_FOLLOWER);
 			return rv;
 		}
-		r->current_term = term;
 		r->voted_for = r->id;
 		tracef("self elect and convert to leader");
 		return convertToLeader(r);
